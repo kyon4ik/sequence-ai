@@ -7,10 +7,7 @@ use sequence_agents::{HeuristicAgent, Policy};
 use sequence_game::{Action, Card, Game, Outcome, Player, PlayerView};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    model::{GreedyPolicy, Network},
-    observation::action_index,
-};
+use super::model::{GreedyPolicy, Network};
 
 const PRIOR_TEMPERATURE: f32 = 0.25;
 const EXPLORATION: f32 = 1.25;
@@ -67,7 +64,10 @@ impl<'a> SearchPolicy<'a> {
         let network = self.greedy.network;
         let data = network.action_scores(&network.observe(view), self.greedy.device);
         let scores = data.as_slice::<f32>().expect("DQN scores are f32");
-        Node::new(&view.legal_actions, scores)
+        Node::new(
+            network.architecture().legal_choices(&view.legal_actions),
+            scores,
+        )
     }
 
     fn simulate(&mut self, game: &mut Game, player: Player, node: &mut Node, depth: usize) -> f32 {
@@ -188,11 +188,8 @@ struct Edge {
 }
 
 impl Node {
-    fn new(actions: &[Action], scores: &[f32]) -> Self {
-        let mut candidates: Vec<_> = actions
-            .iter()
-            .filter_map(|&action| action_index(action).map(|index| (index, action)))
-            .collect();
+    fn new(actions: impl Iterator<Item = (usize, Action)>, scores: &[f32]) -> Self {
+        let mut candidates: Vec<_> = actions.collect();
         candidates.sort_unstable_by_key(|&(index, _)| index);
 
         let value = candidates

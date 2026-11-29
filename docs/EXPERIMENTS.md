@@ -13,24 +13,41 @@ All arms used Double DQN and seeds 42–44. Each run trained for 51,200 episodes
 | Immediate-win supervision | [Training preset](../experiments/double-dqn-immediate-win-full.json) | Adds an auxiliary loss with weight 0.1 and a 0.1 Q-value margin to rank an immediate win above legal alternatives. Keeps the Heuristic share at 20%. |
 | Temperature-controlled exploration | [Training preset](../experiments/double-dqn-temperature-full.json) | Keeps immediate-win supervision and samples legal actions from a softmax over their Q-values. The temperature anneals from 0.5 to 0.025 over 750,000 learner decisions. |
 | Public move history | [Training preset](../experiments/double-dqn-history-full.json) | Adds the opponent’s last four public card plays and their board targets to the supervised model’s inputs. |
+| Spatial model | [Training preset](../experiments/double-dqn-spatial-full.json) | Keeps immediate-win supervision and the 20% Heuristic share. Uses eight board planes and a convolutional head that scores ordinary plays, wild Jacks, and removal Jacks for each square. A separate head scores dead-card exchanges. |
 
 ## Results
 
-The table averages seeds 42–44 at the checkpoints nearest 1,533,464 learner decisions. Win rates use 128 shared validation deals, each played from both seats. The tactics columns report how often a move that wins immediately or claims the first sequence ranked first on fixed sets of 334 and 480 positions, respectively.
+The table averages seeds 42–44 at the saved evaluation checkpoints nearest 1,319,372 learner decisions for each run. The checkpoints span 1.31–1.36 million decisions. Win rates use 128 shared validation deals, each played from both seats. The tactics columns report how often a move that wins immediately or claims the first sequence ranked first on fixed sets of 334 and 480 positions, respectively.
 
 | Name | Win rates (Heuristic · Random) | Tactics immediate win | Tactics first sequence |
 | --- | ---: | ---: | ---: |
-| 20% Heuristic opponents | 19.0% · 89.7% | 28.5% | 19.2% |
-| 50% Heuristic opponents | 13.9% · 91.7% | 28.0% | 19.9% |
-| Immediate-win supervision | 28.6% · 94.3% | 49.8% | 43.3% |
-| Temperature-controlled exploration | 20.8% · 94.3% | 46.6% | 38.1% |
-| Public move history | 25.7% · 93.1% | 49.4% | 40.5% |
+| 20% Heuristic opponents | 16.4% · 90.9% | 25.1% | 17.9% |
+| 50% Heuristic opponents | 14.3% · 90.6% | 27.2% | 18.3% |
+| Immediate-win supervision | 26.2% · 94.3% | 44.9% | 38.4% |
+| Temperature-controlled exploration | 20.1% · 92.8% | 42.4% | 34.0% |
+| Public move history | 23.6% · 93.2% | 48.6% | 37.3% |
+| Spatial model | 28.3% · 96.7% | 83.8% | 84.8% |
 
-On the separate 256-deal holdout, the final public-history checkpoints won 23.0% against Heuristic and 94.5% against Random. The final supervised checkpoints averaged 26.4% and 95.5%. Both arms reached 1.54–1.57 million decisions per seed.
+The combined figures reuse the saved evaluations for all six arms. Each arm keeps its original checkpoint sampling grid. Dots show individual seeds at their checkpoint decision counts, and lines connect the three-seed means at the mean decision count.
 
 ![Validation win rates against Random and Heuristic across training](figures/dqn-validation-win-rates.svg)
 
 ![Top-ranked immediate wins and first-sequence moves across training](figures/dqn-tactical-rankings.svg)
+
+### Spatial model on the holdout
+
+On the 256-deal holdout, the final spatial checkpoints won 29.6% against Heuristic and 96.2% against Random after about 1.32 million learner decisions per seed. The final legacy checkpoints with immediate-win supervision won 26.4% and 95.5% after 1.54–1.55 million decisions. The final public-history checkpoints won 23.0% and 94.5% after 1.56–1.57 million decisions. [Spatial comparison config](../experiments/dqn-spatial-evaluation.json)
+
+To separate reaching a winning position from converting it, each validation-selected checkpoint replayed the same holdout deals against Heuristic with one rule override. The policy played greedily until it had a legal winning move, then took it. Each arm played 1,536 games across seeds 42–44, with both seats per deal.
+
+| Metric against Heuristic | Legacy supervised | Spatial |
+| --- | ---: | ---: |
+| Games with at least one legal winning move | 31.4% (482/1,536) | 33.1% (508/1,536) |
+| Individual winning chances taken | 56.3% | 91.7% |
+| Games won greedily when a winning move was available | 83.0% | 97.4% |
+| Greedy win rate | 26.0% | 32.2% |
+
+The spatial model converted a higher share of games with a winning chance by 14.5 percentage points (95% interval, +10.8 to +18.1). The difference in reaching those positions was +1.7 points (−1.2 to +4.6). The intervals use 10,000 bootstrap resamples of the 256 holdout deals with seed 20261124, keeping both seats and all three training seeds together for each deal.
 
 ## Information set MCTS with frozen Double DQN
 

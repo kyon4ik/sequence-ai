@@ -155,6 +155,10 @@ pub struct Board {
 impl Board {
     pub const LAYOUT_ID: &str = "tabletop";
 
+    pub const fn label(position: Position) -> Option<Card> {
+        TABLETOP.labels[position.0]
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             chips: [None; SPACE_COUNT],
@@ -162,7 +166,7 @@ impl Board {
     }
 
     pub fn space(&self, position: Position) -> Space {
-        match TABLETOP.labels[position.0] {
+        match Self::label(position) {
             Some(card) => Space::Labeled {
                 card,
                 chip: self.chip(position),

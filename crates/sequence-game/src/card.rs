@@ -49,7 +49,7 @@ pub struct Card {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Effect {
+pub enum Effect {
     Match,
     Wild,
     Remove,
@@ -66,7 +66,7 @@ impl Card {
             .flat_map(|suit| RANKS.into_iter().map(move |rank| Self::new(rank, suit)))
     }
 
-    pub(crate) fn effect(self) -> Effect {
+    pub const fn effect(self) -> Effect {
         match (self.rank, self.suit) {
             (Rank::Jack, Suit::Clubs | Suit::Diamonds) => Effect::Wild,
             (Rank::Jack, Suit::Hearts | Suit::Spades) => Effect::Remove,

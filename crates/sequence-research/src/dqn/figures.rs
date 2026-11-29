@@ -7,11 +7,13 @@ use crate::Result;
 const INK: RGBColor = RGBColor(24, 38, 55);
 const MUTED: RGBColor = RGBColor(77, 94, 111);
 const GRID: RGBColor = RGBColor(224, 230, 236);
-const PALETTE: [RGBColor; 4] = [
+const PALETTE: [RGBColor; 6] = [
     RGBColor(38, 99, 170),
     RGBColor(180, 104, 26),
     RGBColor(21, 125, 103),
     RGBColor(145, 72, 149),
+    RGBColor(245, 130, 48),
+    RGBColor(185, 40, 77),
 ];
 const FONT: &str = "sans-serif";
 const WIDTH: u32 = 1240;

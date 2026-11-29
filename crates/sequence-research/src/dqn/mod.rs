@@ -25,6 +25,7 @@ use crate::Result;
 use self::{
     evaluation::{Checkpoint, evaluate},
     model::{MoveHistory, Network},
+    observation::Architecture,
     snapshot::{LogOffsets, Metadata},
     training::Trainer,
 };
@@ -97,6 +98,8 @@ struct Config {
     inference_device: Option<Backend>,
     #[serde(default)]
     target: Target,
+    #[serde(default, skip_serializing_if = "Architecture::is_legacy")]
+    architecture: Architecture,
     seed: u64,
     first_shuffle_seed: u64,
     episodes: NonZeroUsize,
@@ -147,6 +150,9 @@ struct Evaluation {
 
 impl Config {
     fn validate(&self) -> Result<Exploration> {
+        if self.architecture == Architecture::Spatial && !self.move_history.is_disabled() {
+            return Err("spatial architecture requires move_history to be disabled".into());
+        }
         if !(0.0..=1.0).contains(&self.gamma) {
             return Err("gamma must be between 0 and 1".into());
         }
@@ -408,8 +414,8 @@ fn train_run(
     let model = trainer.learner.online.parameter_counts();
     let checkpoint = |episode, trainer: &Trainer<'_>, logs: &mut TrainingLogs| -> Result<()> {
         let online = trainer.learner.online.checkpoint()?.shared();
-        let network = Network::new(inference_device, config.move_history)
-            .try_load_record(ModuleRecord::from_bytes(online.clone())?)?
+        let network = Network::new(inference_device, config.architecture, config.move_history)
+            .load_checkpoint(ModuleRecord::from_bytes(online.clone())?)?
             .valid();
 
         for totals in evaluate(

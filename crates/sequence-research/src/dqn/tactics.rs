@@ -6,14 +6,10 @@ use std::{
 
 use burn::tensor::Device;
 use sequence_agents::{Policy, RandomAgent};
-use sequence_game::{Game, GameConfig, Player};
+use sequence_game::{Action, Game, GameConfig, Player};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Evaluation, last_seed,
-    model::Network,
-    observation::{ACTIONS, Observation, action_index},
-};
+use super::{Evaluation, last_seed, model::Network, observation::Observation};
 use crate::Result;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -66,7 +62,7 @@ pub(super) struct Position {
     seat: usize,
     tactic: Tactic,
     observation: Observation,
-    candidates: Vec<(usize, bool)>,
+    candidates: Vec<(Action, bool)>,
 }
 
 pub(super) fn positions(
@@ -103,17 +99,16 @@ pub(super) fn positions(
                 let actions: Vec<_> = view
                     .legal_actions
                     .iter()
-                    .filter_map(|&action| {
-                        let index = action_index(action)?;
+                    .map(|&action| {
                         let preview = view.preview_play(action);
-                        Some((
-                            index,
+                        (
+                            action,
                             [
                                 preview.as_ref().is_some_and(|p| p.wins),
                                 view.claimed_sequences[seat].is_empty()
                                     && preview.is_some_and(|p| !p.new_claims.is_empty()),
                             ],
-                        ))
+                        )
                     })
                     .collect();
                 for (i, tactic) in TACTICS.into_iter().enumerate() {
@@ -196,18 +191,28 @@ pub(super) fn score(
     episode: Option<usize>,
 ) -> Result<Vec<Score>> {
     let mut results = Vec::with_capacity(positions.len());
+    let architecture = network.architecture();
     for batch in positions.chunks(64) {
         let data = network
             .forward(batch.iter().map(|p| &p.observation), device)
             .into_data();
-        for (p, scores) in batch
-            .iter()
-            .zip(data.as_slice::<f32>()?.as_chunks::<ACTIONS>().0.iter())
-        {
+        for (p, scores) in batch.iter().zip(
+            data.as_slice::<f32>()?
+                .chunks_exact(architecture.action_count()),
+        ) {
             if !scores.iter().all(|x| x.is_finite()) {
                 return Err("non-finite probe score".into());
             }
-            let mut ranked = p.candidates.clone();
+            let mut ranked: Vec<_> = p
+                .candidates
+                .iter()
+                .map(|&(action, tactical)| {
+                    (
+                        architecture.action_index(action).expect("scored action"),
+                        tactical,
+                    )
+                })
+                .collect();
             let Ranking {
                 rank,
                 best_tactical_q,

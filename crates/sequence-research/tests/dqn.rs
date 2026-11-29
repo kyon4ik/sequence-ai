@@ -209,6 +209,15 @@ fn trains_and_evaluates_a_checkpoint_against_both_baselines() {
 
 #[test]
 fn resume_recovers_the_latest_checkpoint_and_matches_uninterrupted_training() {
+    verify_resume("legacy");
+}
+
+#[test]
+fn spatial_double_dqn_resumes_and_loads_its_checkpoint_for_evaluation() {
+    verify_resume("spatial");
+}
+
+fn verify_resume(architecture: &str) {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
     let config_path = root.join("config.json");
@@ -216,6 +225,9 @@ fn resume_recovers_the_latest_checkpoint_and_matches_uninterrupted_training() {
     let resumed = root.join("resumed");
     let mut config: Value = serde_json::from_str(include_str!("fixtures/dqn.json")).unwrap();
     config["target"] = json!("double_dqn");
+    if architecture == "spatial" {
+        config["architecture"] = json!(architecture);
+    }
     let fields = config.as_object_mut().unwrap();
     for name in ["epsilon_start", "epsilon_end", "epsilon_decay_decisions"] {
         fields.remove(name);
@@ -292,6 +304,20 @@ fn resume_recovers_the_latest_checkpoint_and_matches_uninterrupted_training() {
         let (actual_name, _, _, _, actual) = actual.into_parts().unwrap();
         assert_eq!(name, actual_name);
         assert!(*expected == *actual, "tensor {name} differs after resuming");
+    }
+
+    if architecture == "spatial" {
+        let recorded: Value =
+            serde_json::from_slice(&fs::read(resumed.join("config.json")).unwrap()).unwrap();
+        assert_eq!(recorded["architecture"], "spatial");
+        run_successfully(
+            Command::new(env!("CARGO_BIN_EXE_sequence-research"))
+                .arg("evaluate-dqn")
+                .arg(resumed.join("checkpoints/episode-000008.bpk"))
+                .arg(&config_path)
+                .arg("--output")
+                .arg(root.join("evaluation")),
+        );
     }
 }
 

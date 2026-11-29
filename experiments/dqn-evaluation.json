@@ -20,6 +20,10 @@
     {
       "directory": "double-dqn-history-full",
       "label": "Immediate-win loss + opponent history"
+    },
+    {
+      "directory": "double-dqn-spatial-full",
+      "label": "Immediate-win loss + spatial model"
     }
   ],
   "seeds": [

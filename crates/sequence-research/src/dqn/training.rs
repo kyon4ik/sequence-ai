@@ -23,31 +23,39 @@ use crate::{Result, experiment::GameEnd};
 use super::{
     Config, Exploration, Target,
     model::Network,
-    observation::{ACTIONS, Observation, action_index, legal_mask},
+    observation::{Architecture, Observation},
 };
 
 #[derive(Serialize, Deserialize)]
 struct Decision {
     observation: Observation,
-    #[serde(with = "super::snapshot::array")]
-    legal: [bool; ACTIONS],
+    legal: Box<[bool]>,
     winning_actions: Vec<usize>,
 }
 
 impl Decision {
-    fn new(view: &PlayerView<'_>, observation: Observation, label_wins: bool) -> Self {
+    fn new(
+        view: &PlayerView<'_>,
+        observation: Observation,
+        architecture: Architecture,
+        label_wins: bool,
+    ) -> Self {
+        let mut legal = vec![false; architecture.action_count()].into_boxed_slice();
         let mut winning_actions = Vec::new();
-        if label_wins {
-            winning_actions.extend(view.legal_actions.iter().filter_map(|&action| {
-                view.preview_play(action)
-                    .filter(|preview| preview.wins)
-                    .and_then(|_| action_index(action))
-            }));
+        for (index, action) in architecture.legal_choices(&view.legal_actions) {
+            legal[index] = true;
+            if label_wins
+                && view
+                    .preview_play(action)
+                    .is_some_and(|preview| preview.wins)
+            {
+                winning_actions.push(index);
+            }
         }
 
         Self {
             observation,
-            legal: legal_mask(view),
+            legal,
             winning_actions,
         }
     }
@@ -132,7 +140,7 @@ impl<'a> Trainer<'a> {
     ) -> Self {
         device.seed(config.seed);
         let training_device = device.clone().autodiff();
-        let online = Network::new(&training_device, config.move_history);
+        let online = Network::new(&training_device, config.architecture, config.move_history);
         let mut sampling = ChaCha8Rng::seed_from_u64(config.seed);
         sampling.set_stream(1);
         let mut opponent_rng = ChaCha8Rng::seed_from_u64(config.seed);
@@ -166,8 +174,8 @@ impl<'a> Trainer<'a> {
     pub fn save_state(&self, writer: impl Write, online: &Bytes) -> Result<()> {
         let state = SavedTrainer {
             online: online.clone(),
-            target: self.learner.target.clone().into_record().into_bytes()?,
-            opponent: self.opponent.clone().into_record().into_bytes()?,
+            target: self.learner.target.checkpoint()?,
+            opponent: self.opponent.checkpoint()?,
             optimizer: self.learner.optimizer.into_bytes()?,
             replay: &self.replay,
             exploration: self.exploration.clone(),
@@ -192,22 +200,40 @@ impl<'a> Trainer<'a> {
         {
             return Err("checkpoint replay length disagrees with the insertion count".into());
         }
+        let action_count = self.config.architecture.action_count();
+        let valid_decision = |decision: &Decision| {
+            decision.legal.len() == action_count
+                && decision
+                    .winning_actions
+                    .iter()
+                    .all(|&index| decision.legal.get(index) == Some(&true))
+        };
+        if state.replay.iter().any(|experience| {
+            !valid_decision(&experience.state)
+                || experience.state.legal.get(experience.action) != Some(&true)
+                || experience
+                    .next
+                    .as_deref()
+                    .is_some_and(|next| !valid_decision(next))
+        }) {
+            return Err("checkpoint replay contains invalid action indices or masks".into());
+        }
 
         let online = state.online.shared();
         self.learner.online = self
             .learner
             .online
             .clone()
-            .try_load_record(ModuleRecord::from_bytes(online.clone())?)?;
+            .load_checkpoint(ModuleRecord::from_bytes(online.clone())?)?;
         self.learner.target = self
             .learner
             .target
             .clone()
-            .try_load_record(ModuleRecord::from_bytes(state.target)?)?;
+            .load_checkpoint(ModuleRecord::from_bytes(state.target)?)?;
         self.opponent = self
             .opponent
             .clone()
-            .try_load_record(ModuleRecord::from_bytes(state.opponent)?)?;
+            .load_checkpoint(ModuleRecord::from_bytes(state.opponent)?)?;
         self.learner.optimizer = AdamConfig::new().init().from_bytes(state.optimizer)?;
 
         self.learner_policy = None;
@@ -287,7 +313,8 @@ impl<'a> Trainer<'a> {
                 }
             } else {
                 let observation = self.learner.online.observe(&view);
-                let decision = Rc::new(Decision::new(&view, observation, label_wins));
+                let architecture = self.config.architecture;
+                let decision = Rc::new(Decision::new(&view, observation, architecture, label_wins));
                 if let Some((state, action)) = pending.take() {
                     self.record(Experience {
                         state,
@@ -298,7 +325,7 @@ impl<'a> Trainer<'a> {
                 }
 
                 let action = self.learner_action(&view, &decision.observation)?;
-                let index = action_index(action).expect("scored action");
+                let index = architecture.action_index(action).expect("scored action");
                 immediate_win_opportunities += usize::from(!decision.winning_actions.is_empty());
                 immediate_wins_taken += usize::from(decision.winning_actions.contains(&index));
                 pending = Some((decision, index));
@@ -362,8 +389,13 @@ impl<'a> Trainer<'a> {
         let temperature = match self.exploration_schedule {
             Exploration::Epsilon(schedule) => {
                 if self.exploration.random::<f64>() < schedule.at(self.decisions) {
-                    return Ok(view.legal_actions
-                        [self.exploration.random_range(0..view.legal_actions.len())]);
+                    let choices: Vec<_> = self
+                        .config
+                        .architecture
+                        .legal_choices(&view.legal_actions)
+                        .map(|(_, action)| action)
+                        .collect();
+                    return Ok(choices[self.exploration.random_range(0..choices.len())]);
                 }
                 None
             }
@@ -438,7 +470,8 @@ impl Learner {
         batch: &[&Experience],
     ) -> Result<()> {
         let size = batch.len();
-        let mut legal = Vec::with_capacity(size * ACTIONS);
+        let action_count = config.architecture.action_count();
+        let mut legal = Vec::with_capacity(size * action_count);
         let mut terminals = Vec::with_capacity(size);
         let mut rewards = Vec::with_capacity(size);
         let mut actions = Vec::with_capacity(size);
@@ -460,7 +493,7 @@ impl Learner {
             })
         };
         let next_scores = self.target.forward(next_states(), device);
-        let legal = Tensor::from_data(TensorData::new(legal, [size, ACTIONS]), device);
+        let legal = Tensor::from_data(TensorData::new(legal, [size, action_count]), device);
         let terminals = Tensor::from_data(TensorData::new(terminals, [size, 1]), device);
         let rewards = Tensor::from_data(TensorData::new(rewards, [size, 1]), device);
         let selector = match config.target {
@@ -528,6 +561,7 @@ fn immediate_win_loss<'a>(
 ) -> Option<Tensor<1>> {
     const MARGIN: f32 = 0.1;
 
+    let [_, action_count] = scores.dims();
     let mut rows = Vec::new();
     let mut winning = Vec::new();
     let mut alternatives = Vec::new();
@@ -535,7 +569,7 @@ fn immediate_win_loss<'a>(
         if state.winning_actions.is_empty() {
             continue;
         }
-        let mut wins = [false; ACTIONS];
+        let mut wins = vec![false; action_count];
         for &action in &state.winning_actions {
             wins[action] = true;
         }
@@ -558,9 +592,10 @@ fn immediate_win_loss<'a>(
     let count = rows.len();
     let rows = Tensor::<1, Int>::from_data(TensorData::new(rows, [count]), device);
     let scores = scores.select(0, rows);
-    let winning = Tensor::<2, Bool>::from_data(TensorData::new(winning, [count, ACTIONS]), device);
+    let winning =
+        Tensor::<2, Bool>::from_data(TensorData::new(winning, [count, action_count]), device);
     let alternatives =
-        Tensor::<2, Bool>::from_data(TensorData::new(alternatives, [count, ACTIONS]), device);
+        Tensor::<2, Bool>::from_data(TensorData::new(alternatives, [count, action_count]), device);
     let best_win = scores
         .clone()
         .mask_fill(winning.bool_not(), f32::NEG_INFINITY)
@@ -596,6 +631,7 @@ mod tests {
     use sequence_game::Game;
 
     use super::*;
+    use crate::dqn::observation::LEGACY_ACTIONS;
 
     #[test]
     fn mixed_opponents_schedule_one_seeded_heuristic_per_block() {
@@ -659,13 +695,18 @@ mod tests {
         });
         let decision = |winning_actions: Vec<usize>| {
             let view = game.view(Player::One);
-            let mut state = Decision::new(&view, Observation::new(&view, false), false);
-            state.legal = std::array::from_fn(|i| i < 3);
+            let mut state = Decision::new(
+                &view,
+                Observation::new(&view, false),
+                Architecture::Legacy,
+                false,
+            );
+            state.legal = (0..LEGACY_ACTIONS).map(|i| i < 3).collect();
             state.winning_actions = winning_actions;
             state
         };
         let states = [decision(vec![0, 1]), decision(vec![]), decision(vec![2])];
-        let mut values = [[100.0f32; ACTIONS]; 3];
+        let mut values = [[100.0f32; LEGACY_ACTIONS]; 3];
         values[0][..3].copy_from_slice(&[-0.3, 0.1, 0.4]);
         values[2][..3].copy_from_slice(&[0.1, 0.3, 0.8]);
 
