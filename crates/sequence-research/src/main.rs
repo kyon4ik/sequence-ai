@@ -2,6 +2,7 @@ mod dqn;
 mod experiment;
 mod inspect;
 mod plots;
+mod search_diagnostics;
 mod summary;
 
 use std::{
@@ -27,7 +28,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
         "Run reproducible Sequence policy matchups. Copy experiments/random-vs-heuristic.json ",
         "to define your own experiment. Choose random, heuristic, dqn, or ismcts for each policy. ",
         "For dqn and ismcts, set checkpoint to a .bpk path relative to the config file. ",
-        "For ismcts, also set search.simulations and search.depth (root-player decisions).\n\n",
+        "For ismcts, set search.simulations and search.depth (root-player decisions). ",
+        "Optional search settings include reply_model (dqn or heuristic) and take_immediate_wins.\n\n",
         "Each deal is played twice with the policies in swapped seats. Seat one opens both games. The figures show ",
         "results for the first configured policy. Share the config and Git revision ",
         "to reproduce a run with cargo run --locked."
@@ -188,6 +190,11 @@ fn run(config_path: &Path, output: Option<PathBuf>) -> Result<()> {
         fs::write(
             directory.join("move-times.json"),
             serde_json::to_string_pretty(&move_timing)? + "\n",
+        )?;
+        search_diagnostics::write(
+            &directory.join("search-tactics.csv"),
+            config.policies,
+            &report,
         )?;
     }
     plots::write_figures(directory, &report, &summary)?;

@@ -162,7 +162,10 @@ fn trains_and_evaluates_a_checkpoint_against_both_baselines() {
         json!({
             "policies": ["ismcts", "dqn"],
             "checkpoint": "run/checkpoints/episode-000001.bpk",
-            "search": {"simulations": 4, "depth": 2},
+            "search": {
+                "simulations": 4, "depth": 2,
+                "reply_model": "heuristic", "take_immediate_wins": true
+            },
             "first_shuffle_seed": 18000000,
             "deal_count": 1,
             "policy_seed": 2080,
@@ -191,6 +194,17 @@ fn trains_and_evaluates_a_checkpoint_against_both_baselines() {
     assert_eq!(times[0]["policy"], "ismcts");
     assert_eq!(times[0]["decisions"], 4);
     assert_eq!(times[1]["decisions"], 4);
+
+    let tactics = fs::read(search_report.join("search-tactics.csv")).unwrap();
+    assert_eq!(
+        tactics,
+        fs::read(repeated.join("search-tactics.csv")).unwrap()
+    );
+    let mut reader = csv::Reader::from_reader(tactics.as_slice());
+    let records: Vec<_> = reader.records().collect::<Result<_, _>>().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(&records[0][2], "one");
+    assert_eq!(&records[1][2], "two");
 }
 
 #[test]

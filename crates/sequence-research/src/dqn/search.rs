@@ -3,7 +3,7 @@ use std::{collections::HashMap, num::NonZeroUsize};
 use burn::tensor::Device;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use sequence_agents::Policy;
+use sequence_agents::{HeuristicAgent, Policy};
 use sequence_game::{Action, Card, Game, Outcome, Player, PlayerView};
 use serde::{Deserialize, Serialize};
 
@@ -15,18 +15,32 @@ use super::{
 const PRIOR_TEMPERATURE: f32 = 0.25;
 const EXPLORATION: f32 = 1.25;
 const DISCOUNT: f32 = 0.99;
+const REPLY_SEED_MASK: u64 = 0x2cb0_f69f_4abe_a221;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReplyModel {
+    #[default]
+    Dqn,
+    Heuristic,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchSettings {
     pub simulations: NonZeroUsize,
     pub depth: NonZeroUsize,
+    #[serde(default)]
+    pub reply_model: ReplyModel,
+    #[serde(default)]
+    pub take_immediate_wins: bool,
 }
 
 pub(crate) struct SearchPolicy<'a> {
     greedy: GreedyPolicy<'a>,
     settings: SearchSettings,
     rng: ChaCha8Rng,
+    heuristic_reply: Option<Box<HeuristicAgent>>,
 }
 
 impl<'a> SearchPolicy<'a> {
@@ -40,6 +54,12 @@ impl<'a> SearchPolicy<'a> {
             greedy: GreedyPolicy { network, device },
             settings,
             rng: ChaCha8Rng::seed_from_u64(seed),
+            heuristic_reply: match settings.reply_model {
+                ReplyModel::Dqn => None,
+                ReplyModel::Heuristic => {
+                    Some(Box::new(HeuristicAgent::new(seed ^ REPLY_SEED_MASK)))
+                }
+            },
         }
     }
 
@@ -96,9 +116,11 @@ impl<'a> SearchPolicy<'a> {
                 }
                 Action::Pass
             } else {
-                self.greedy
-                    .choose_action(&view)
-                    .expect("opponent has a legal action")
+                let reply = match self.heuristic_reply.as_mut() {
+                    Some(heuristic) => heuristic.choose_action(&view),
+                    None => self.greedy.choose_action(&view),
+                };
+                reply.expect("opponent has a legal action")
             };
             game.apply(actor, action)
                 .expect("simulated action is legal");
@@ -116,6 +138,12 @@ impl Policy for SearchPolicy<'_> {
             _ => {}
         }
 
+        if self.settings.take_immediate_wins
+            && let Some(action) = immediate_win(view)
+        {
+            return Some(action);
+        }
+
         let mut tree = self.node(view);
         for _ in 0..self.settings.simulations.get() {
             let mut game = Game::sample_from(view, &mut self.rng);
@@ -130,6 +158,13 @@ impl Policy for SearchPolicy<'_> {
             })
             .map(|edge| edge.action)
     }
+}
+
+pub(crate) fn immediate_win(view: &PlayerView<'_>) -> Option<Action> {
+    view.legal_actions.iter().copied().find(|&action| {
+        view.preview_play(action)
+            .is_some_and(|preview| preview.wins)
+    })
 }
 
 #[derive(Eq, Hash, PartialEq)]

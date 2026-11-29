@@ -98,7 +98,7 @@ impl ExperimentConfig {
             starting_player: STARTING_PLAYER,
             policy_seed: self.policy_seed,
             action_limit: self.action_limit,
-            capture_replays: false,
+            capture_replays: self.search.is_some(),
         };
         let timings = self
             .search

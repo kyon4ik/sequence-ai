@@ -136,6 +136,7 @@ impl PlayerView<'_> {
 }
 
 /// Full game state for the caller that runs the game and supplies views to policies.
+#[derive(Clone)]
 pub struct Game {
     config: GameConfig,
     board: Board,
