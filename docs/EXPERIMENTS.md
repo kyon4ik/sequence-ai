@@ -4,7 +4,7 @@ The training presets record model and optimizer settings. The evaluation suite r
 
 ## Completed training experiments
 
-All arms used Double DQN and seeds 42–44. Each run trained for 51,200 episodes. The temperature run for seed 42 continued to 148,480 episodes (4,171,829 learner decisions).
+All arms used Double DQN and seeds 42–44. Each run initially trained for 51,200 episodes. Seed 42 continued to 148,480 episodes (4,171,829 learner decisions) in the temperature arm and to 179,200 episodes (4,107,663 learner decisions) in the spatial-global arm.
 
 | Name | Config | Description |
 | --- | --- | --- |
@@ -14,10 +14,11 @@ All arms used Double DQN and seeds 42–44. Each run trained for 51,200 episodes
 | Temperature-controlled exploration | [Training preset](../experiments/double-dqn-temperature-full.json) | Keeps immediate-win supervision and samples legal actions from a softmax over their Q-values. The temperature anneals from 0.5 to 0.025 over 750,000 learner decisions. |
 | Public move history | [Training preset](../experiments/double-dqn-history-full.json) | Adds the opponent’s last four public card plays and their board targets to the supervised model’s inputs. |
 | Spatial model | [Training preset](../experiments/double-dqn-spatial-full.json) | Keeps immediate-win supervision and the 20% Heuristic share. Uses eight board planes and a convolutional head that scores ordinary plays, wild Jacks, and removal Jacks for each square. A separate head scores dead-card exchanges. |
+| Spatial-global model | [Training preset](../experiments/double-dqn-spatial-global-full.json) | Projects the exchange head’s 128 whole-board features to 32 channels and adds them to each square’s features before ReLU and the play head. Adds 4,128 trainable parameters. |
 
 ## Results
 
-The table averages seeds 42–44 at the saved evaluation checkpoints nearest 1,319,372 learner decisions for each run. The checkpoints span 1.31–1.36 million decisions. Win rates use 128 shared validation deals, each played from both seats. The tactics columns report how often a move that wins immediately or claims the first sequence ranked first on fixed sets of 334 and 480 positions, respectively.
+The table covers the six original arms and averages seeds 42–44 at the saved evaluation checkpoints nearest 1,319,372 learner decisions for each run. The checkpoints span 1.31–1.36 million decisions. Win rates use 128 shared validation deals, each played from both seats. The tactics columns report how often a move that wins immediately or claims the first sequence ranked first on fixed sets of 334 and 480 positions, respectively.
 
 | Name | Win rates (Heuristic · Random) | Tactics immediate win | Tactics first sequence |
 | --- | ---: | ---: | ---: |
@@ -48,6 +49,22 @@ To separate reaching a winning position from converting it, each validation-sele
 | Greedy win rate | 26.0% | 32.2% |
 
 The spatial model converted a higher share of games with a winning chance by 14.5 percentage points (95% interval, +10.8 to +18.1). The difference in reaching those positions was +1.7 points (−1.2 to +4.6). The intervals use 10,000 bootstrap resamples of the 256 holdout deals with seed 20261124, keeping both seats and all three training seeds together for each deal.
+
+### Spatial-global continuation
+
+The spatial-global run for seed 42 resumed from episode 51,200 with `resume-dqn <run> --episodes 179200`. The continuation added 2,826,503 learner decisions. Evaluation used 256 deals from the temperature experiment, with shuffle seeds 12,000,000–12,000,255, policy seed 2042, and both seats per deal. The sweep sampled 29 of 141 checkpoints by learner-decision count. The starting checkpoint was also evaluated on the same panel. [Holdout config](../experiments/next-holdout.json)
+
+| Checkpoint | Episode | Learner decisions | Win rate vs. Heuristic | Win rate vs. Random | Immediate wins ranked first | First sequences ranked first |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Start of continuation | 51,200 | 1,281,160 | 39.5% (202/512) | 97.5% | 78.1% | 72.2% |
+| Highest sampled Heuristic win rate | 152,320 | 3,524,804 | 44.7% (229/512) | 97.3% | 78.7% | 70.8% |
+| Final | 179,200 | 4,107,663 | 39.8% (204/512) | 97.9% | 74.4% | 75.7% |
+
+The final checkpoint gained 0.4 percentage points against each opponent. The paired 95% intervals were −4.7 to +5.7 points against Heuristic and −1.2 to +2.0 against Random. The intervals use 10,000 bootstrap resamples of the deals with seed 20261129 and keep both seats together. The same deals were used to select and score the highest sampled checkpoint. The tactics columns use 352 immediate-win positions and 490 first-sequence positions.
+
+![Seed-42 spatial-global holdout win rates across training](figures/dqn-spatial-global-continuation-win-rates.svg)
+
+![Seed-42 spatial-global tactical rankings across training](figures/dqn-spatial-global-continuation-tactics.svg)
 
 ## Information set MCTS with frozen Double DQN
 
