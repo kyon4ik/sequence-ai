@@ -7,7 +7,7 @@ use clap::Args;
 use plotters::prelude::*;
 use sequence_agents::Policy;
 use sequence_game::{Action, Player, PlayerView};
-use sequence_match::{EvaluationConfig, evaluate as evaluate_matches};
+use sequence_match::{EvaluationConfig, EvaluationReport, evaluate as evaluate_matches};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,12 +36,21 @@ pub(super) struct MatchOptions {
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
-struct Tactics {
+pub(super) struct Tactics {
     take_immediate_wins: bool,
     first_sequence_opportunities: usize,
     first_sequences_taken: usize,
     immediate_win_opportunities: usize,
     immediate_wins_taken: usize,
+}
+
+impl Tactics {
+    pub(super) fn new(take_immediate_wins: bool) -> Self {
+        Self {
+            take_immediate_wins,
+            ..Self::default()
+        }
+    }
 }
 
 struct EvaluationPolicy<'a> {
@@ -157,31 +166,12 @@ pub(super) fn evaluate_with_games(
     options: &MatchOptions,
     mut game_row: impl FnMut(GameRow) -> Result<()>,
 ) -> Result<[Totals; 2]> {
-    let last = last_seed(settings.first_shuffle_seed, settings.deal_count)?;
-    let mut evaluation = EvaluationConfig {
-        policy_ids: ["dqn".into(), String::new()],
-        shuffle_seeds: (settings.first_shuffle_seed..=last).collect(),
-        starting_player: Player::One,
-        policy_seed: settings.policy_seed,
-        action_limit,
-        capture_replays: false,
-    };
+    let mut evaluation = match_config(settings, action_limit)?;
     let mut versus = |opponent: AgentKind| -> Result<_> {
         evaluation.policy_ids[1] = opponent.to_string();
-        let tactics = (options.tactics || options.take_immediate_wins).then(|| {
-            Cell::new(Tactics {
-                take_immediate_wins: options.take_immediate_wins,
-                ..Tactics::default()
-            })
-        });
-        let report = evaluate_matches(
-            &evaluation,
-            |_| EvaluationPolicy {
-                greedy: GreedyPolicy { network, device },
-                tactics: tactics.as_ref(),
-            },
-            |seed| opponent.build(seed),
-        )?;
+        let tactics = (options.tactics || options.take_immediate_wins)
+            .then(|| Cell::new(Tactics::new(options.take_immediate_wins)));
+        let report = play_opponent(network, device, &evaluation, opponent, tactics.as_ref())?;
         for pair in &report.pairs {
             for (seat, game) in pair.iter().enumerate() {
                 game_row(GameRow {
@@ -206,6 +196,38 @@ pub(super) fn evaluate_with_games(
         })
     };
     Ok([versus(AgentKind::Random)?, versus(AgentKind::Heuristic)?])
+}
+
+pub(super) fn match_config(
+    settings: &Evaluation,
+    action_limit: NonZeroUsize,
+) -> Result<EvaluationConfig> {
+    let last = last_seed(settings.first_shuffle_seed, settings.deal_count)?;
+    Ok(EvaluationConfig {
+        policy_ids: ["dqn".into(), String::new()],
+        shuffle_seeds: (settings.first_shuffle_seed..=last).collect(),
+        starting_player: Player::One,
+        policy_seed: settings.policy_seed,
+        action_limit,
+        capture_replays: false,
+    })
+}
+
+pub(super) fn play_opponent(
+    network: &Network,
+    device: &Device,
+    config: &EvaluationConfig,
+    opponent: AgentKind,
+    tactics: Option<&Cell<Tactics>>,
+) -> Result<EvaluationReport> {
+    Ok(evaluate_matches(
+        config,
+        |_| EvaluationPolicy {
+            greedy: GreedyPolicy { network, device },
+            tactics,
+        },
+        |seed| opponent.build(seed),
+    )?)
 }
 
 pub fn write_report(directory: &Path, model: ParameterCounts, rows: &[Checkpoint]) -> Result<()> {

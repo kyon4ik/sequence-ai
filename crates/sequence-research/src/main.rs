@@ -86,6 +86,8 @@ enum Command {
     },
     /// Compare saved DQN runs on shared deals and export an SVG evaluation report
     EvaluateDqnSuite(dqn::suite::Options),
+    /// Compare two DQN arms against Heuristic at matched budgets on paired holdout deals
+    EvaluateDqnHoldout(dqn::suite::holdout::Options),
     /// Open a local browser to filter and replay games from a run
     Inspect {
         /// Directory produced by the run command
@@ -118,6 +120,7 @@ fn main() -> ExitCode {
             options,
         } => dqn::evaluate_report(&input, &config, device, options),
         Command::EvaluateDqnSuite(options) => dqn::suite::run(options),
+        Command::EvaluateDqnHoldout(options) => dqn::suite::holdout::run(options),
         Command::Inspect {
             run,
             game_id,

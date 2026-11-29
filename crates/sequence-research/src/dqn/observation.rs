@@ -27,6 +27,7 @@ pub enum Architecture {
     #[default]
     Legacy,
     Spatial,
+    SpatialGlobal,
 }
 
 impl Architecture {
@@ -37,14 +38,14 @@ impl Architecture {
     pub fn action_count(self) -> usize {
         match self {
             Self::Legacy => LEGACY_ACTIONS,
-            Self::Spatial => SPATIAL_ACTIONS,
+            Self::Spatial | Self::SpatialGlobal => SPATIAL_ACTIONS,
         }
     }
 
     pub fn action_index(self, action: Action) -> Option<usize> {
         match self {
             Self::Legacy => legacy_action_index(action),
-            Self::Spatial => spatial_action_index(action),
+            Self::Spatial | Self::SpatialGlobal => spatial_action_index(action),
         }
     }
 

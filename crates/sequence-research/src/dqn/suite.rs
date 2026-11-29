@@ -1,3 +1,4 @@
+pub mod holdout;
 mod reuse;
 mod statistics;
 
@@ -84,6 +85,7 @@ struct Run {
     arm: usize,
     seed: u64,
     directory: PathBuf,
+    planned_episodes: NonZeroUsize,
     checkpoints: Vec<Available>,
     // Each target within this run's budget maps to a checkpoint index.
     sampled: Vec<Option<usize>>,
@@ -279,23 +281,9 @@ pub fn run(options: Options) -> Result<()> {
 }
 
 fn discover(config: &Config) -> Result<Vec<Run>> {
-    if config.arms.is_empty() || config.seeds.is_empty() || config.checkpoint_percent.get() > 100 {
-        return Err(
-            "configure at least one arm and seed and a checkpoint percent from 1 to 100".into(),
-        );
+    if config.checkpoint_percent.get() > 100 {
+        return Err("checkpoint percent must be from 1 to 100".into());
     }
-    if config.seeds.iter().collect::<BTreeSet<_>>().len() != config.seeds.len()
-        || config
-            .arms
-            .iter()
-            .map(|arm| &arm.directory)
-            .collect::<BTreeSet<_>>()
-            .len()
-            != config.arms.len()
-    {
-        return Err("arm directories and training seeds must be unique".into());
-    }
-
     let panels = [&config.validation, &config.holdout, &config.tactics];
     for (index, panel) in panels.into_iter().enumerate() {
         last_seed(panel.first_shuffle_seed, panel.deal_count)?;
@@ -306,11 +294,33 @@ fn discover(config: &Config) -> Result<Vec<Run>> {
         }
     }
 
+    discover_runs(&config.runs_directory, &config.arms, &config.seeds, &panels)
+}
+
+fn discover_runs(
+    runs_directory: &Path,
+    arms: &[Arm],
+    seeds: &[u64],
+    panels: &[&Evaluation],
+) -> Result<Vec<Run>> {
+    if arms.is_empty() || seeds.is_empty() {
+        return Err("configure at least one arm and training seed".into());
+    }
+    if seeds.iter().collect::<BTreeSet<_>>().len() != seeds.len()
+        || arms
+            .iter()
+            .map(|arm| &arm.directory)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != arms.len()
+    {
+        return Err("arm directories and training seeds must be unique".into());
+    }
+
     let mut runs = Vec::new();
-    for (arm, definition) in config.arms.iter().enumerate() {
-        for &seed in &config.seeds {
-            let directory = config
-                .runs_directory
+    for (arm, definition) in arms.iter().enumerate() {
+        for &seed in seeds {
+            let directory = runs_directory
                 .join(&definition.directory)
                 .join(format!("seed-{seed}"));
             let saved: RunSettings = read_config(&directory.join("config.json"))?;
@@ -360,6 +370,7 @@ fn discover(config: &Config) -> Result<Vec<Run>> {
                 arm,
                 seed,
                 directory,
+                planned_episodes: settings.episodes,
                 checkpoints,
                 sampled: Vec::new(),
             });

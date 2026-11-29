@@ -150,7 +150,7 @@ struct Evaluation {
 
 impl Config {
     fn validate(&self) -> Result<Exploration> {
-        if self.architecture == Architecture::Spatial && !self.move_history.is_disabled() {
+        if !self.architecture.is_legacy() && !self.move_history.is_disabled() {
             return Err("spatial architecture requires move_history to be disabled".into());
         }
         if !(0.0..=1.0).contains(&self.gamma) {

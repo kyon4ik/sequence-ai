@@ -52,8 +52,7 @@ fn tactics(replay: &Replay, game_id: usize, seat: Seat) -> Result<GameTactics> {
         .rposition(|action| action.player == player);
     let opponent_won_on_next_turn =
         replay.end == MatchEnd::Completed(Outcome::Win(opponent)) && last_decision.is_some();
-    let opponent_won_on_first_action =
-        opponent_won_on_next_turn && last_decision == replay.actions.len().checked_sub(2);
+    let before_loss = move_before_immediate_loss(replay, player);
 
     let mut counts = GameTactics {
         game_id,
@@ -62,7 +61,7 @@ fn tactics(replay: &Replay, game_id: usize, seat: Seat) -> Result<GameTactics> {
         immediate_win_opportunities: 0,
         missed_immediate_wins: 0,
         opponent_won_on_next_turn,
-        opponent_won_on_first_action,
+        opponent_won_on_first_action: before_loss.is_some(),
         blocking_play_available: false,
     };
 
@@ -81,11 +80,32 @@ fn tactics(replay: &Replay, game_id: usize, seat: Seat) -> Result<GameTactics> {
                     .is_some_and(|preview| preview.wins),
             );
         }
-        if opponent_won_on_first_action && Some(index) == last_decision {
+        if Some(index) == before_loss {
             counts.blocking_play_available = has_block(position.game(), &view, action);
         }
     })?;
     Ok(counts)
+}
+
+pub(crate) fn missed_block(replay: &Replay, player: Player) -> Result<bool> {
+    let Some(index) = move_before_immediate_loss(replay, player) else {
+        return Ok(false);
+    };
+    let mut available = false;
+    replay.play(|_, position| {
+        if position.action_count() == index {
+            let game = position.game();
+            available = has_block(game, &game.view(player), replay.actions[index].action);
+        }
+    })?;
+    Ok(available)
+}
+
+fn move_before_immediate_loss(replay: &Replay, player: Player) -> Option<usize> {
+    let index = replay.actions.len().checked_sub(2)?;
+    (replay.end == MatchEnd::Completed(Outcome::Win(player.opponent()))
+        && replay.actions[index].player == player)
+        .then_some(index)
 }
 
 fn has_block(game: &Game, view: &PlayerView<'_>, chosen: Action) -> bool {

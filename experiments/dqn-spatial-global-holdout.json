@@ -1,0 +1,18 @@
+{
+  "runs_directory": "results/experiments",
+  "arms": [
+    {"directory": "double-dqn-spatial-full", "label": "Spatial"},
+    {"directory": "double-dqn-spatial-global-full", "label": "Whole-board play head"}
+  ],
+  "seeds": [42, 43, 44],
+  "target_decisions": 1300000,
+  "device": "cpu",
+  "action_limit": 512,
+  "holdout": {
+    "first_shuffle_seed": 31000000,
+    "deal_count": 256,
+    "policy_seed": 2046
+  },
+  "bootstrap_seed": 20261129,
+  "bootstrap_replicates": 10000
+}

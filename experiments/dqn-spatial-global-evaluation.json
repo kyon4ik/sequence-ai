@@ -1,0 +1,34 @@
+{
+  "runs_directory": "results/experiments",
+  "arms": [
+    {
+      "directory": "double-dqn-spatial-full",
+      "label": "Spatial Double DQN"
+    },
+    {
+      "directory": "double-dqn-spatial-global-full",
+      "label": "Whole-board play head"
+    }
+  ],
+  "seeds": [42, 43, 44],
+  "checkpoint_percent": 20,
+  "device": "cpu",
+  "action_limit": 512,
+  "validation": {
+    "first_shuffle_seed": 14000000,
+    "deal_count": 128,
+    "policy_seed": 2043
+  },
+  "holdout": {
+    "first_shuffle_seed": 31000000,
+    "deal_count": 256,
+    "policy_seed": 2046
+  },
+  "tactics": {
+    "first_shuffle_seed": 16000000,
+    "deal_count": 256,
+    "policy_seed": 2045
+  },
+  "bootstrap_seed": 20261129,
+  "bootstrap_replicates": 10000
+}

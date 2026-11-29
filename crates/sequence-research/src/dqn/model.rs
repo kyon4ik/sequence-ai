@@ -77,6 +77,7 @@ pub struct SpatialNetwork {
     play: Conv2d,
     exchange_hidden: Linear,
     exchange: Linear,
+    play_context: Option<Linear>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -100,13 +101,16 @@ impl Network {
     ) -> Self {
         match architecture {
             Architecture::Legacy => Self::Legacy(LegacyNetwork::new(device, move_history)),
-            Architecture::Spatial => Self::Spatial(SpatialNetwork::new(device)),
+            Architecture::Spatial | Architecture::SpatialGlobal => Self::Spatial(
+                SpatialNetwork::new(device, architecture == Architecture::SpatialGlobal),
+            ),
         }
     }
 
     pub(super) fn architecture(&self) -> Architecture {
         match self {
             Self::Legacy(_) => Architecture::Legacy,
+            Self::Spatial(model) if model.play_context.is_some() => Architecture::SpatialGlobal,
             Self::Spatial(_) => Architecture::Spatial,
         }
     }
@@ -117,6 +121,7 @@ impl Network {
         let architecture = match metadata.get(ARCHITECTURE_METADATA).map(String::as_str) {
             None => Architecture::Legacy,
             Some("spatial") => Architecture::Spatial,
+            Some("spatial_global") => Architecture::SpatialGlobal,
             Some(mode) => {
                 return Err(format!("unknown checkpoint architecture {mode:?}").into());
             }
@@ -152,10 +157,14 @@ impl Network {
                 };
                 (model.into_record(), metadata)
             }
-            Self::Spatial(model) => (
-                model.into_record(),
-                Some((ARCHITECTURE_METADATA, "spatial")),
-            ),
+            Self::Spatial(model) => {
+                let metadata = if model.play_context.is_some() {
+                    "spatial_global"
+                } else {
+                    "spatial"
+                };
+                (model.into_record(), Some((ARCHITECTURE_METADATA, metadata)))
+            }
         };
         let bytes = record.into_bytes()?;
         match metadata {
@@ -193,6 +202,10 @@ impl Network {
                     + model.play.bias.num_params()
                     + model.exchange_hidden.bias.num_params()
                     + model.exchange.bias.num_params()
+                    + model
+                        .play_context
+                        .as_ref()
+                        .map_or(0, |layer| layer.bias.num_params())
             }
         };
         ParameterCounts {
@@ -304,7 +317,7 @@ impl LegacyNetwork {
 }
 
 impl SpatialNetwork {
-    fn new(device: &Device) -> Self {
+    fn new(device: &Device, global_play_context: bool) -> Self {
         Self {
             conv1: board_conv(SPATIAL_BOARD_CHANNELS, device),
             conv2: board_conv(CHANNELS, device),
@@ -313,6 +326,8 @@ impl SpatialNetwork {
             play: Conv2dConfig::new([CHANNELS, PLAY_PLANES], [1, 1]).init(device),
             exchange_hidden: LinearConfig::new(CHANNELS * SQUARES, HIDDEN).init(device),
             exchange: LinearConfig::new(HIDDEN, EXCHANGE_ACTIONS).init(device),
+            play_context: global_play_context
+                .then(|| LinearConfig::new(HIDDEN, CHANNELS).init(device)),
         }
     }
 
@@ -348,8 +363,17 @@ impl SpatialNetwork {
         let board = relu(self.conv2.forward(board));
         let board = relu(self.conv3.forward(board));
 
-        let play = self.play.forward(board.clone()).flatten(1, 3);
-        let exchange = relu(self.exchange_hidden.forward(board.flatten(1, 3)));
+        let exchange = relu(self.exchange_hidden.forward(board.clone().flatten(1, 3)));
+        let play_features = match &self.play_context {
+            Some(layer) => {
+                let context = layer
+                    .forward(exchange.clone())
+                    .reshape([count, CHANNELS, 1, 1]);
+                relu(board + context)
+            }
+            None => board,
+        };
+        let play = self.play.forward(play_features).flatten(1, 3);
         Tensor::cat(vec![play, self.exchange.forward(exchange)], 1)
     }
 }
@@ -408,6 +432,55 @@ mod tests {
     use sequence_game::{Game, GameConfig, Player};
 
     use super::*;
+
+    #[test]
+    fn spatial_play_context_keeps_exchange_scores_and_round_trips() {
+        let device = Device::flex();
+        let spatial = SpatialNetwork::new(&device, false);
+        let baseline = Network::Spatial(spatial.clone());
+        let global = Network::Spatial(SpatialNetwork {
+            play_context: Some(LinearConfig::new(HIDDEN, CHANNELS).init(&device)),
+            ..spatial
+        });
+        let baseline_parameters = baseline.parameter_counts();
+        let global_parameters = global.parameter_counts();
+        assert_eq!(
+            global_parameters.trainable_parameters - baseline_parameters.trainable_parameters,
+            4_128,
+        );
+        assert_eq!(global_parameters.biases - baseline_parameters.biases, 32);
+
+        let game = Game::new(GameConfig {
+            shuffle_seed: 0,
+            starting_player: Player::One,
+            policies: Default::default(),
+        });
+        let observation = baseline.observe(&game.view(Player::One));
+        let scores = |network: &Network| {
+            network
+                .action_scores(&observation, &device)
+                .try_into_vec::<f32>()
+                .unwrap()
+        };
+        let baseline_scores = scores(&baseline);
+        let global_scores = scores(&global);
+        let exchange_start = PLAY_PLANES * SQUARES;
+        assert_ne!(
+            baseline_scores[..exchange_start],
+            global_scores[..exchange_start]
+        );
+        assert_eq!(
+            baseline_scores[exchange_start..],
+            global_scores[exchange_start..]
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.bpk");
+        std::fs::write(&path, &*global.checkpoint().unwrap()).unwrap();
+        let loaded = Network::load(&path, &device).unwrap();
+        assert_eq!(loaded.architecture(), Architecture::SpatialGlobal);
+        assert_eq!(scores(&loaded), global_scores);
+    }
 
     #[test]
     fn saved_history_models_score_public_plays_or_mask_them() {
