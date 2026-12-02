@@ -14,6 +14,7 @@ const _: () = assert!(BOARD_SIZE * BOARD_SIZE <= u128::BITS as usize);
 static LINE_MASKS: LazyLock<Vec<u128>> =
     LazyLock::new(|| Sequence::all().map(|line| line_mask(&line)).collect());
 
+#[derive(Clone)]
 pub struct HeuristicAgent {
     rng: ChaCha8Rng,
 }

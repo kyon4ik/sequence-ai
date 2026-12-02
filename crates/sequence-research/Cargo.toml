@@ -17,6 +17,7 @@ rand = { version = "0.9", default-features = false, features = ["alloc"] }
 rand_chacha = { version = "0.9", default-features = false, features = ["serde"] }
 rayon = "1.12"
 sequence-agents = { path = "../sequence-agents" }
+sequence-dqn = { path = "../sequence-dqn" }
 sequence-game = { path = "../sequence-game" }
 sequence-match = { path = "../sequence-match" }
 serde = { version = "1", features = ["derive", "rc"] }

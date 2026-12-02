@@ -1,9 +1,11 @@
 [workspace]
 members = [
     "crates/sequence-agents",
+    "crates/sequence-dqn",
     "crates/sequence-game",
     "crates/sequence-match",
     "crates/sequence-research",
+    "crates/sequence-server",
 ]
 resolver = "3"
 

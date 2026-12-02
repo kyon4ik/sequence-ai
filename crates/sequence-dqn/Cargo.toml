@@ -1,0 +1,16 @@
+[package]
+name = "sequence-dqn"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std", "flex", "rayon", "simd"] }
+burn-pack = "0.22.1"
+rand = { version = "0.9", default-features = false, features = ["alloc"] }
+rand_chacha = { version = "0.9", default-features = false }
+sequence-agents = { path = "../sequence-agents" }
+sequence-game = { path = "../sequence-game" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

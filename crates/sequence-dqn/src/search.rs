@@ -16,7 +16,7 @@ const REPLY_SEED_MASK: u64 = 0x2cb0_f69f_4abe_a221;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReplyModel {
+pub enum ReplyModel {
     #[default]
     Dqn,
     Heuristic,
@@ -24,7 +24,7 @@ pub(crate) enum ReplyModel {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SearchSettings {
+pub struct SearchSettings {
     pub simulations: NonZeroUsize,
     pub depth: NonZeroUsize,
     #[serde(default)]
@@ -33,7 +33,8 @@ pub(crate) struct SearchSettings {
     pub take_immediate_wins: bool,
 }
 
-pub(crate) struct SearchPolicy<'a> {
+#[derive(Clone)]
+pub struct SearchPolicy<'a> {
     greedy: GreedyPolicy<'a>,
     settings: SearchSettings,
     rng: ChaCha8Rng,
@@ -160,7 +161,7 @@ impl Policy for SearchPolicy<'_> {
     }
 }
 
-pub(crate) fn immediate_win(view: &PlayerView<'_>) -> Option<Action> {
+pub fn immediate_win(view: &PlayerView<'_>) -> Option<Action> {
     view.legal_actions.iter().copied().find(|&action| {
         view.preview_play(action)
             .is_some_and(|preview| preview.wins)

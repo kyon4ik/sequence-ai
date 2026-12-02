@@ -68,7 +68,7 @@ The final checkpoint gained 0.4 percentage points against each opponent. The pai
 
 ## Information set MCTS with frozen Double DQN
 
-Greedy DQN and information set Monte Carlo tree search (ISMCTS) used the same seed-42 temperature checkpoint, `episode-148480.bpk`. Search samples the opponent hand and draw pile uniformly from unseen cards, uses greedy DQN for simulated opponent replies, and uses the frozen Q-values for action priors and leaf estimates. A 16-deal development panel compared 32 and 128 simulations per move. The 32-simulation budget won more games in both development matchups and was selected for the holdout, with a depth of two decisions for the searching player. [Search implementation](../crates/sequence-research/src/dqn/search.rs)
+Greedy DQN and information set Monte Carlo tree search (ISMCTS) used the same seed-42 temperature checkpoint, `episode-148480.bpk`. Search samples the opponent hand and draw pile uniformly from unseen cards, uses greedy DQN for simulated opponent replies, and uses the frozen Q-values for action priors and leaf estimates. A 16-deal development panel compared 32 and 128 simulations per move. The 32-simulation budget won more games in both development matchups and was selected for the holdout, with a depth of two decisions for the searching player. [Search implementation](../crates/sequence-dqn/src/search.rs)
 
 Each holdout deal was played twice with the policies swapping seats. Shuffle seeds ranged from 19,000,000 to 19,000,511, with an action limit of 512 and policy seeds 2090–2099 across the ten batches. The added 320 deals were evaluated after the initial 192. The 95% intervals use 10,000 bootstrap resamples with both seats kept together for each deal and bootstrap seed 20261125.
 

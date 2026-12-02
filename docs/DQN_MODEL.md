@@ -1,10 +1,10 @@
 # DQN model architecture
 
-DQN and Double DQN use the same convolutional Q-network. It encodes the board from the acting player's perspective, combines that encoding with card and game-state features, and predicts one Q-value for each of 528 action slots. The algorithms differ in how they compute the next-state training target. DQN takes the maximum legal Q-value from the target network. Double DQN selects the legal action with the online network and evaluates it with the target network. [Network implementation](../crates/sequence-research/src/dqn/model.rs) · [Training implementation](../crates/sequence-research/src/dqn/training.rs)
+DQN and Double DQN use the same convolutional Q-network. It encodes the board from the acting player's perspective, combines that encoding with card and game-state features, and predicts one Q-value for each of 528 action slots. The algorithms differ in how they compute the next-state training target. DQN takes the maximum legal Q-value from the target network. Double DQN selects the legal action with the online network and evaluates it with the target network. [Network implementation](../crates/sequence-dqn/src/model.rs) · [Training implementation](../crates/sequence-research/src/dqn/training.rs)
 
 ## Inputs
 
-Each observation comes from the acting player's view. The board, their own hand, public discards, and public game-state information form the inputs. The opponent's hand contributes only its size, and the draw pile contributes only its size. [Observation encoding](../crates/sequence-research/src/dqn/observation.rs)
+Each observation comes from the acting player's view. The board, their own hand, public discards, and public game-state information form the inputs. The opponent's hand contributes only its size, and the draw pile contributes only its size. [Observation encoding](../crates/sequence-dqn/src/observation.rs)
 
 ### Board tensor
 
@@ -58,7 +58,7 @@ The default network has 518,544 trainable parameters, including biases. Both his
 
 ## Output and action selection
 
-The output tensor has shape `[batch_size, 528]`. Each entry is a raw Q-value estimate of the discounted return for taking that action in the current observation. The output layer applies no softmax. [Action encoding](../crates/sequence-research/src/dqn/observation.rs)
+The output tensor has shape `[batch_size, 528]`. Each entry is a raw Q-value estimate of the discounted return for taking that action in the current observation. The output layer applies no softmax. [Action encoding](../crates/sequence-dqn/src/observation.rs)
 
 | Output indices | Action slots |
 | --- | --- |
@@ -66,4 +66,4 @@ The output tensor has shape `[batch_size, 528]`. Each entry is a raw Q-value est
 | 96–479 | Play a jack at a target square, with a block of 96 squares for each suit in clubs, diamonds, hearts, spades order |
 | 480–527 | Exchange a dead ordinary card, with a block of 12 ranks per suit in the same suit and rank order as the context counts, omitting jacks |
 
-Within each play block, target squares are in row-major order with the four free corners skipped. Greedy play selects the highest-scoring legal action and breaks ties by choosing the lower output index. Temperature sampling, when configured, uses only legal actions. A forced pass bypasses the network because pass has no output slot. [Action selection](../crates/sequence-research/src/dqn/model.rs)
+Within each play block, target squares are in row-major order with the four free corners skipped. Greedy play selects the highest-scoring legal action and breaks ties by choosing the lower output index. Temperature sampling, when configured, uses only legal actions. A forced pass bypasses the network because pass has no output slot. [Action selection](../crates/sequence-dqn/src/model.rs)

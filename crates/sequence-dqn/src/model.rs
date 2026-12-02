@@ -33,7 +33,7 @@ const ARCHITECTURE_METADATA: &str = "sequence.architecture.v1";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum MoveHistory {
+pub enum MoveHistory {
     #[default]
     Disabled,
     Zeroed,
@@ -41,7 +41,7 @@ pub(super) enum MoveHistory {
 }
 
 impl MoveHistory {
-    pub(super) fn is_disabled(&self) -> bool {
+    pub fn is_disabled(&self) -> bool {
         *self == Self::Disabled
     }
 
@@ -94,11 +94,7 @@ fn board_conv(inputs: usize, device: &Device) -> Conv2d {
 }
 
 impl Network {
-    pub(super) fn new(
-        device: &Device,
-        architecture: Architecture,
-        move_history: MoveHistory,
-    ) -> Self {
+    pub fn new(device: &Device, architecture: Architecture, move_history: MoveHistory) -> Self {
         match architecture {
             Architecture::Legacy => Self::Legacy(LegacyNetwork::new(device, move_history)),
             Architecture::Spatial | Architecture::SpatialGlobal => Self::Spatial(
@@ -107,7 +103,7 @@ impl Network {
         }
     }
 
-    pub(super) fn architecture(&self) -> Architecture {
+    pub fn architecture(&self) -> Architecture {
         match self {
             Self::Legacy(_) => Architecture::Legacy,
             Self::Spatial(model) if model.play_context.is_some() => Architecture::SpatialGlobal,
@@ -139,7 +135,7 @@ impl Network {
             .valid())
     }
 
-    pub(super) fn load_checkpoint(self, record: ModuleRecord) -> Result<Self> {
+    pub fn load_checkpoint(self, record: ModuleRecord) -> Result<Self> {
         // Record the inner network directly to preserve the legacy tensor names.
         Ok(match self {
             Self::Legacy(model) => Self::Legacy(model.try_load_record(record)?),
@@ -147,7 +143,7 @@ impl Network {
         })
     }
 
-    pub(super) fn checkpoint(&self) -> Result<Bytes> {
+    pub fn checkpoint(&self) -> Result<Bytes> {
         let (record, metadata) = match self.valid() {
             Self::Legacy(model) => {
                 let metadata = match model.move_history {
@@ -178,7 +174,7 @@ impl Network {
         }
     }
 
-    pub(super) fn observe(&self, view: &PlayerView<'_>) -> Observation {
+    pub fn observe(&self, view: &PlayerView<'_>) -> Observation {
         let history =
             matches!(self, Self::Legacy(model) if model.move_history == MoveHistory::Opponent);
         Observation::new(view, history)
@@ -265,7 +261,7 @@ impl Network {
         )
     }
 
-    pub(super) fn action_scores(&self, observation: &Observation, device: &Device) -> TensorData {
+    pub(crate) fn action_scores(&self, observation: &Observation, device: &Device) -> TensorData {
         self.forward(std::iter::once(observation), device)
             .into_data()
     }
@@ -407,6 +403,7 @@ fn sample_legal_action(
     Ok(candidates[weights.sample(rng)].0)
 }
 
+#[derive(Clone, Copy)]
 pub struct GreedyPolicy<'a> {
     pub network: &'a Network,
     pub device: &'a Device,

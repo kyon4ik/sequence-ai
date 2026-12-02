@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use sequence_game::{Action, BOARD_SIZE, Board, Card, Player, Position, Rank, Space, Suit};
+use sequence_game::{Action, BOARD_SIZE, Board, Card, Player, Position, Space};
 use sequence_match::{AppliedAction, Match};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -276,11 +276,11 @@ impl From<AppliedAction> for RecordedAction {
     fn from(applied: AppliedAction) -> Self {
         let action = match applied.action {
             Action::Play { card, target } => ReplayAction::Play {
-                card: card_label(card),
+                card: card.to_string(),
                 target: cell_index(target),
             },
             Action::Exchange(card) => ReplayAction::Exchange {
-                card: card_label(card),
+                card: card.to_string(),
             },
             Action::Pass => ReplayAction::Pass,
         };
@@ -308,7 +308,7 @@ impl Frame {
             *board = Position::all()
                 .map(|position| match one.board.space(position) {
                     Space::Corner => None,
-                    Space::Labeled { card, .. } => Some(card_label(card)),
+                    Space::Labeled { card, .. } => Some(card.to_string()),
                 })
                 .collect();
         }
@@ -362,7 +362,7 @@ impl HandCard {
             })
             .collect();
         Self {
-            card: card_label(card),
+            card: card.to_string(),
             dead: board.is_dead_card(card),
             exchangeable: actions.contains(&Action::Exchange(card)),
             targets,
@@ -372,29 +372,4 @@ impl HandCard {
 
 fn cell_index(position: Position) -> usize {
     position.row() * BOARD_SIZE + position.column()
-}
-
-fn card_label(card: Card) -> String {
-    let rank = match card.rank {
-        Rank::Ace => "A",
-        Rank::Two => "2",
-        Rank::Three => "3",
-        Rank::Four => "4",
-        Rank::Five => "5",
-        Rank::Six => "6",
-        Rank::Seven => "7",
-        Rank::Eight => "8",
-        Rank::Nine => "9",
-        Rank::Ten => "10",
-        Rank::Queen => "Q",
-        Rank::King => "K",
-        Rank::Jack => "J",
-    };
-    let suit = match card.suit {
-        Suit::Clubs => '♣',
-        Suit::Diamonds => '♦',
-        Suit::Hearts => '♥',
-        Suit::Spades => '♠',
-    };
-    format!("{rank}{suit}")
 }

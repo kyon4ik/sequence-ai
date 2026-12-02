@@ -81,6 +81,7 @@ impl Error for MatchError {
     }
 }
 
+#[derive(Clone)]
 pub struct Match {
     config: MatchConfig,
     game: Game,
@@ -116,6 +117,10 @@ impl Match {
 
     pub fn action_count(&self) -> usize {
         self.action_count
+    }
+
+    pub fn recorded_actions(&self) -> Option<&[AppliedAction]> {
+        self.recorded_actions.as_deref()
     }
 
     pub fn current_player(&self) -> Option<Player> {

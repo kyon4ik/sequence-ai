@@ -1,9 +1,6 @@
 mod evaluation;
 mod figures;
-pub(crate) mod model;
-mod observation;
 mod sampling;
-pub(crate) mod search;
 mod snapshot;
 pub mod suite;
 mod tactics;
@@ -21,6 +18,8 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::Result;
+
+pub(crate) use sequence_dqn::{model, observation, search};
 
 use self::{
     evaluation::{Checkpoint, evaluate},

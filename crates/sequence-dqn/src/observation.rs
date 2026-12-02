@@ -119,9 +119,9 @@ fn card_counts(cards: &[Card]) -> [f32; CARDS] {
 
 #[derive(Serialize, Deserialize)]
 pub struct Observation {
-    #[serde(with = "super::snapshot::array")]
+    #[serde(with = "crate::array")]
     pub board: [f32; BOARD_CHANNELS * SQUARES],
-    #[serde(with = "super::snapshot::array")]
+    #[serde(with = "crate::array")]
     pub features: [f32; CONTEXT_FEATURES],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recent_plays: Option<[Option<(usize, usize)>; PLAY_HISTORY_LENGTH]>,
