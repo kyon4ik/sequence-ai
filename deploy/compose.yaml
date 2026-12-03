@@ -1,0 +1,65 @@
+services:
+  server:
+    image: ${SERVER_IMAGE:?Set SERVER_IMAGE}
+    restart: unless-stopped
+    cpus: 1.5
+    mem_limit: 1536m
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    volumes:
+      - type: bind
+        source: ${SERVER_CONFIG_DIR:?Set SERVER_CONFIG_DIR}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.1:8080/api/agents']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  frontend:
+    image: ${FRONTEND_IMAGE:?Set FRONTEND_IMAGE}
+    restart: unless-stopped
+    # UID 0 in rootless Docker maps to the dedicated deployment account.
+    user: '0:0'
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    environment:
+      SOCKET_PATH: /run/sequence/frontend.sock
+      ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
+      SEQUENCE_API_ORIGIN: http://server:8080
+    volumes:
+      - type: bind
+        source: ${FRONTEND_SOCKET_DIR:?Set FRONTEND_SOCKET_DIR}
+        target: /run/sequence
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          require('node:http').get({
+            socketPath: process.env.SOCKET_PATH,
+            path: '/api/agents',
+            signal: AbortSignal.timeout(2000)
+          }, response => {
+            response.resume();
+            if (response.statusCode !== 200) process.exitCode = 1;
+          }).on('error', () => { process.exitCode = 1; });
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+networks:
+  default:
+    internal: true

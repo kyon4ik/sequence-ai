@@ -4,6 +4,8 @@ An RL course project on learning to play two-player Sequence under incomplete in
 
 [Game rules](docs/RULES.md) · [Experiment catalog](docs/EXPERIMENTS.md)
 
+To host the human-vs-AI web app, follow the [VPS deployment guide](docs/DEPLOYMENT.md).
+
 ## Install
 
 Start with a clone or a copy of the repository. If you have access to the GitHub repository, run these commands in a terminal.

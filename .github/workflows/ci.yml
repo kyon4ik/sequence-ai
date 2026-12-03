@@ -1,0 +1,151 @@
+name: CI and publish
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +1.99.1 fmt --all --check
+      - name: Run Clippy
+        run: cargo +1.99.1 clippy --locked --workspace --all-targets
+      - name: Run tests
+        run: cargo +1.99.1 test --locked --workspace
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  deployment-config:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate the deployment script and Compose configuration
+        env:
+          SERVER_IMAGE: sequence-server:ci
+          FRONTEND_IMAGE: sequence-frontend:ci
+          SERVER_CONFIG_DIR: ${{ github.workspace }}/deploy
+          FRONTEND_SOCKET_DIR: ${{ runner.temp }}/sequence-proxy
+          PUBLIC_ORIGIN: https://sequence.example.com
+        run: |
+          bash -n deploy/deploy.sh
+          docker compose -f deploy/compose.yaml config --quiet
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [rust, frontend, deployment-config]
+    runs-on: ${{ vars.SEQUENCE_PLATFORM == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PLATFORM: ${{ vars.SEQUENCE_PLATFORM || 'linux/amd64' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set the image repository
+        id: images
+        run: |
+          case "$PLATFORM" in
+            linux/amd64|linux/arm64) ;;
+            *) echo "Set SEQUENCE_PLATFORM to linux/amd64 or linux/arm64." >&2; exit 1 ;;
+          esac
+          printf 'repository=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the Rust server
+        id: server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: crates/sequence-server/Dockerfile
+          platforms: ${{ env.PLATFORM }}
+          push: true
+          tags: ${{ steps.images.outputs.repository }}-server:${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=server-${{ env.PLATFORM }}
+          cache-to: type=gha,mode=max,scope=server-${{ env.PLATFORM }}
+      - name: Publish the frontend
+        id: frontend
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: frontend
+          platforms: ${{ env.PLATFORM }}
+          push: true
+          tags: ${{ steps.images.outputs.repository }}-frontend:${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=frontend-${{ env.PLATFORM }}
+          cache-to: type=gha,mode=max,scope=frontend-${{ env.PLATFORM }}
+
+      - name: Smoke-test the published images together
+        env:
+          SERVER_IMAGE: ${{ steps.images.outputs.repository }}-server@${{ steps.server.outputs.digest }}
+          FRONTEND_IMAGE: ${{ steps.images.outputs.repository }}-frontend@${{ steps.frontend.outputs.digest }}
+          PUBLIC_ORIGIN: http://localhost
+        run: |
+          export SERVER_CONFIG_DIR="$RUNNER_TEMP/sequence-smoke"
+          export FRONTEND_SOCKET_DIR="$RUNNER_TEMP/sequence-proxy"
+          install -d -m 0755 "$SERVER_CONFIG_DIR"
+          sudo install -d -m 0700 -o root -g root "$FRONTEND_SOCKET_DIR"
+          install -m 0644 deploy/server.heuristic.json "$SERVER_CONFIG_DIR/server.json"
+          compose=(docker compose -p sequence-ci -f deploy/compose.yaml)
+          probe=(sudo curl -fsS --max-time 10 --unix-socket "$FRONTEND_SOCKET_DIR/frontend.sock")
+          cleanup() {
+            if (( $? != 0 )); then "${compose[@]}" logs --no-color; fi
+            "${compose[@]}" down
+          }
+          trap cleanup EXIT
+          "${compose[@]}" pull
+          "${compose[@]}" up --wait --wait-timeout 90 --pull never
+          "${probe[@]}" "$PUBLIC_ORIGIN/" > /dev/null
+          "${probe[@]}" "$PUBLIC_ORIGIN/api/agents" |
+            jq -e 'map(.id) == ["heuristic"]'
+          match=$("${probe[@]}" -H "Origin: $PUBLIC_ORIGIN" \
+            --json '{"opponent":"heuristic"}' "$PUBLIC_ORIGIN/api/matches")
+          match_id=$(jq -er '.match.id | select(test("^[0-9a-f]{32}$"))' <<< "$match")
+          token=$(jq -er '.token | select(test("^[0-9a-f]{64}$"))' <<< "$match")
+          "${probe[@]}" -X DELETE -H "Authorization: Bearer $token" \
+            "$PUBLIC_ORIGIN/api/matches/$match_id"
+          jq -n --arg commit "$GITHUB_SHA" --arg server "$SERVER_IMAGE" \
+            --arg frontend "$FRONTEND_IMAGE" '{commit: $commit, server: $server, frontend: $frontend}' \
+            > release.json
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sequence-release
+          path: release.json
+          if-no-files-found: error
+          overwrite: true

@@ -1,0 +1,69 @@
+name: Deploy production
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful CI and publish run ID from main
+        required: true
+        type: string
+      config:
+        description: Versioned server config directory on the VPS
+        default: heuristic-v1
+        type: string
+
+permissions:
+  actions: read
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: sequence-production
+      cancel-in-progress: false
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_RUN_ID: ${{ inputs.run_id }}
+      RELEASE_CONFIG: ${{ inputs.config }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+    steps:
+      - name: Select the published release
+        run: |
+          [[ $RELEASE_RUN_ID =~ ^[0-9]+$ ]]
+          [[ $RELEASE_CONFIG =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]
+          workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" --jq .id)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID" |
+            jq -er --arg repo "$GITHUB_REPOSITORY" --argjson workflow "$workflow" '
+              select(.workflow_id == $workflow and .head_repository.full_name == $repo and
+                     .event == "push" and .head_branch == "main" and .conclusion == "success")
+              | .head_sha
+            ')
+          gh run download "$RELEASE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name sequence-release --dir "$RUNNER_TEMP/sequence-release"
+          jq -ce --arg commit "$commit" --arg config "$RELEASE_CONFIG" \
+            'select(.commit == $commit) | . + {config: $config}' \
+            "$RUNNER_TEMP/sequence-release/release.json" > "$RUNNER_TEMP/production.json"
+        shell: bash
+      - name: Deploy over SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          : "${DEPLOY_HOST:?Set DEPLOY_HOST}" "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY}" \
+            "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS}"
+          umask 077
+          directory=$(mktemp -d)
+          trap 'rm -f -- "$directory/key" "$directory/known_hosts"; rmdir -- "$directory"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$directory/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$directory/known_hosts"
+          ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+            -o UserKnownHostsFile="$directory/known_hosts" \
+            -i "$directory/key" -p "$DEPLOY_PORT" -l sequence-deploy -- "$DEPLOY_HOST" \
+            < "$RUNNER_TEMP/production.json"
+        shell: bash
