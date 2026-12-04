@@ -125,7 +125,7 @@ jobs:
           probe=(sudo curl -fsS --max-time 10 --unix-socket "$FRONTEND_SOCKET_DIR/frontend.sock")
           cleanup() {
             if (( $? != 0 )); then "${compose[@]}" logs --no-color; fi
-            "${compose[@]}" down
+            "${compose[@]}" down --volumes
           }
           trap cleanup EXIT
           "${compose[@]}" pull
@@ -137,8 +137,24 @@ jobs:
             --json '{"opponent":"heuristic"}' "$PUBLIC_ORIGIN/api/matches")
           match_id=$(jq -er '.match.id | select(test("^[0-9a-f]{32}$"))' <<< "$match")
           token=$(jq -er '.token | select(test("^[0-9a-f]{64}$"))' <<< "$match")
+          move=$(jq -ec '{revision: .match.revision, action: (.match.legal_actions | first)}' <<< "$match")
+          "${probe[@]}" -H "Origin: $PUBLIC_ORIGIN" -H "Authorization: Bearer $token" \
+            --json "$move" "$PUBLIC_ORIGIN/api/matches/$match_id/actions" > /dev/null
           "${probe[@]}" -X DELETE -H "Authorization: Bearer $token" \
             "$PUBLIC_ORIGIN/api/matches/$match_id"
+          archived_game() {
+            "${compose[@]}" exec -T server sqlite3 -batch -noheader \
+              -cmd '.timeout 1000' /var/lib/sequence/games.sqlite3 \
+              "SELECT COUNT(*) FROM games WHERE id = '$match_id' AND end_reason = 'quit'
+                AND action_count >= 1 AND length(moves) = 2 * action_count" </dev/null
+          }
+          for attempt in {1..20}; do
+            if [[ $(archived_game) == 1 ]]; then break; fi
+            sleep 0.25
+          done
+          [[ $(archived_game) == 1 ]]
+          "${compose[@]}" up --wait --wait-timeout 90 --pull never --no-deps --force-recreate server
+          [[ $(archived_game) == 1 ]]
           jq -n --arg commit "$GITHUB_SHA" --arg server "$SERVER_IMAGE" \
             --arg frontend "$FRONTEND_IMAGE" '{commit: $commit, server: $server, frontend: $frontend}' \
             > release.json

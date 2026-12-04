@@ -8,6 +8,8 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     read_only: true
+    environment:
+      SEQUENCE_DATABASE_PATH: /var/lib/sequence/games.sqlite3
     volumes:
       - type: bind
         source: ${SERVER_CONFIG_DIR:?Set SERVER_CONFIG_DIR}
@@ -15,6 +17,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - server_data:/var/lib/sequence
     healthcheck:
       test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.1:8080/api/agents']
       interval: 5s
@@ -64,3 +67,6 @@ services:
 networks:
   default:
     internal: true
+
+volumes:
+  server_data:

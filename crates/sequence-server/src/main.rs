@@ -1,5 +1,6 @@
 mod admission;
 mod agents;
+mod archive;
 mod http;
 mod matches;
 
@@ -13,10 +14,12 @@ use std::{
 
 use clap::Parser;
 use serde::Deserialize;
+use tracing_subscriber::EnvFilter;
 
 use crate::{
     admission::{MAX_SEATS, Matches},
     agents::{AgentConfig, Checkpoints, Registry},
+    archive::Archive,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -27,6 +30,9 @@ struct Cli {
     /// JSON server config, with checkpoint paths relative to this file
     #[arg(long)]
     config: PathBuf,
+    /// Save ended games to this SQLite file
+    #[arg(long, env = "SEQUENCE_DATABASE_PATH", value_name = "PATH")]
+    database: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -53,7 +59,7 @@ fn default_action_limit() -> NonZeroUsize {
     NonZeroUsize::new(512).unwrap()
 }
 
-fn run(path: &Path) -> Result<()> {
+fn run(path: &Path, database: Option<&Path>) -> Result<()> {
     let mut config: Config = serde_json::from_reader(
         fs::File::open(path)
             .map_err(|error| format!("could not open {}: {error}", path.display()))?,
@@ -66,14 +72,34 @@ fn run(path: &Path) -> Result<()> {
     let checkpoints = Checkpoints::load(directory, &mut config.agents)?;
     let agents = Registry::new(config.agents, &checkpoints)?;
     let matches = Matches::new(&agents, config.max_matches, config.action_limit);
-    http::serve(config.bind, &agents, matches)
+    let archive = database
+        .map(|path| {
+            Archive::open(path).map_err(|error| {
+                format!("could not open game archive at {}: {error}", path.display())
+            })
+        })
+        .transpose()?;
+    http::serve(config.bind, &agents, matches, archive)
 }
 
 fn main() -> ExitCode {
-    match run(&Cli::parse().config) {
+    let cli = Cli::parse();
+    let filter = EnvFilter::builder()
+        .with_default_directive("sequence_server=info".parse().expect("default log filter"))
+        .from_env_lossy();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .init();
+    std::panic::set_hook(Box::new(|panic| {
+        tracing::error!(location = ?panic.location(), "server thread panicked");
+    }));
+
+    match run(&cli.config, cli.database.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            tracing::error!(%error, "server stopped");
             ExitCode::FAILURE
         }
     }

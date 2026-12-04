@@ -26,6 +26,7 @@ use crate::{
     Result,
     admission::{Admission, Command, Matches, Requests},
     agents::Registry,
+    archive::Archive,
     matches::Error,
 };
 
@@ -40,13 +41,18 @@ struct App {
     agents_json: Bytes,
 }
 
-pub fn serve(bind: SocketAddr, agents: &Registry<'_>, matches: Matches<'_, '_>) -> Result<()> {
+pub fn serve(
+    bind: SocketAddr,
+    agents: &Registry<'_>,
+    matches: Matches<'_, '_>,
+    archive: Option<Archive>,
+) -> Result<()> {
     let agents_json = Bytes::from(serde_json::to_vec(agents.list())?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    matches.run(&runtime, async move |requests| {
+    matches.run(&runtime, archive, async move |requests| {
         let app = App {
             requests,
             agents_json,
@@ -67,32 +73,54 @@ pub fn serve(bind: SocketAddr, agents: &Registry<'_>, matches: Matches<'_, '_>) 
         let listener = TcpListener::bind(bind).await.map_err(|error| {
             io::Error::new(error.kind(), format!("could not bind to {bind}: {error}"))
         })?;
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         println!("Sequence server at http://{}", listener.local_addr()?);
         io::stdout().flush()?;
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
-        loop {
-            let permit = connections
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("connection limit is open");
-            let (stream, _) = listener.accept().await?;
-            let service = TowerToHyperService::new(router.clone());
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = stream.set_nodelay(true);
-                let _ = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(HEADER_TIMEOUT)
-                    .max_headers(32)
-                    .max_buf_size(16 * 1024)
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+        let shutdown = async {
+            #[cfg(unix)]
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                _ = terminate.recv() => Ok(()),
+            }
+            #[cfg(not(unix))]
+            tokio::signal::ctrl_c().await
+        };
+        tokio::select! {
+            result = shutdown => {
+                tracing::info!("shutting down server");
+                result
+            }
+            result = serve_connections(listener, router) => result,
         }
     })?;
     Ok(())
+}
+
+async fn serve_connections(listener: TcpListener, router: Router) -> io::Result<()> {
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let permit = connections
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("connection limit is open");
+        let (stream, _) = listener.accept().await?;
+        let service = TowerToHyperService::new(router.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = stream.set_nodelay(true);
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .max_headers(32)
+                .max_buf_size(16 * 1024)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
