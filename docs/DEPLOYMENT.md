@@ -20,7 +20,7 @@ ssh-keygen -t ed25519 -N '' -C 'sequence GitHub Actions' -f "$DEPLOY_KEY"
 ssh -p "$SSH_PORT" "$ADMIN@$VPS" 'mkdir -p ~/sequence-bootstrap'
 scp -P "$SSH_PORT" \
   deploy/deploy.sh deploy/compose.yaml deploy/server.heuristic.json \
-  deploy/site.env.example "$DEPLOY_KEY.pub" "$ADMIN@$VPS:sequence-bootstrap/"
+  deploy/site.env.example "$DEPLOY_KEY.pub" "$ADMIN@${VPS}:sequence-bootstrap/"
 ssh -p "$SSH_PORT" "$ADMIN@$VPS"
 ```
 
@@ -161,17 +161,29 @@ curl -fsS https://sequence.example.com/api/agents
 
 ## 4. Deploy the trained opponents
 
-`heuristic-v1` works with the checked-in files. For ISMCTS and Spatial Global, copy the checkpoints from your experiment machine to a new versioned directory. The example below uses the two checkpoints referenced by `server.example.json`.
+`heuristic-v1` works with the checked-in files. For ISMCTS and Spatial Global, run this from the repository root on your experiment machine. `CHECKPOINTS` holds the source paths listed in `server.example.json`, one per line. The block copies those files and writes the matching container-relative paths to the staged `server.json`.
 
 ```bash
 MODEL_CONFIG=$(mktemp -d)
-mkdir "$MODEL_CONFIG/checkpoints"
-jq '(.agents[].policy | select(has("checkpoint")).checkpoint) |=
-    ("checkpoints/" + (split("/") | last)) | .bind = "0.0.0.0:8080"' \
-  server.example.json > "$MODEL_CONFIG/server.json"
-mapfile -t CHECKPOINTS < <(jq -r '.agents[].policy.checkpoint // empty' server.example.json)
-cp -- "${CHECKPOINTS[@]}" "$MODEL_CONFIG/checkpoints/"
-scp -r -P "$SSH_PORT" "$MODEL_CONFIG" "$ADMIN@$VPS:sequence-bootstrap/models-v1"
+CHECKPOINTS=$(jq -er '.agents[].policy.checkpoint // empty' server.example.json)
+(
+  set -e
+  : "${MODEL_CONFIG:?}" "${CHECKPOINTS:?}"
+  mkdir -p "$MODEL_CONFIG/checkpoints"
+  while IFS= read -r checkpoint; do
+    cp -- "$checkpoint" "$MODEL_CONFIG/checkpoints/"
+  done <<< "$CHECKPOINTS"
+  jq '(.agents[].policy | select(has("checkpoint")).checkpoint) |=
+      ("checkpoints/" + (split("/") | last)) | .bind = "0.0.0.0:8080"' \
+    server.example.json > "$MODEL_CONFIG/server.json"
+  ls -lh "$MODEL_CONFIG/checkpoints/"
+)
+```
+
+After both files are listed, upload the staged directory and deploy it.
+
+```bash
+scp -r -P "$SSH_PORT" "$MODEL_CONFIG" "$ADMIN@${VPS}:sequence-bootstrap/models-v1"
 ssh -p "$SSH_PORT" "$ADMIN@$VPS" '
   set -e
   sudo mkdir -m 0755 /opt/sequence/config/models-v1

@@ -1,6 +1,6 @@
 {
   "bind": "127.0.0.1:8080",
-  "max_matches": 256,
+  "max_matches": 100,
   "action_limit": 512,
   "agents": [
     {

@@ -1,6 +1,8 @@
 **
 !package.json
 !package-lock.json
+!api-proxy.js
+!server.js
 !svelte.config.js
 !vite.config.js
 !src/

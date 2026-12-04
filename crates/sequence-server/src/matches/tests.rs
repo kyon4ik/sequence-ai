@@ -31,29 +31,87 @@ impl Policy for FailsOnce {
     }
 }
 
-#[test]
-fn failed_reply_rolls_back_game_and_policy() {
-    let mut session = Session {
-        game: game(42, 512),
+fn session(seed: u64, policy: Box<dyn MatchPolicy>, now: Instant) -> Session<'static> {
+    Session {
+        game: game(seed, 512),
         human: Player::One,
-        policy: Box::new(FailsOnce(true)),
-    };
-    let initial = serde_json::to_value(session.snapshot("test")).unwrap();
+        policy: Some(policy),
+        random: RandomAgent::new(seed),
+        timed_out: Vec::new(),
+        deadline: Some(now + TURN_TIME),
+        failed: false,
+    }
+}
 
-    for _ in 0..2 {
-        let action = session.game.active_view().unwrap().legal_actions[0];
-        assert!(matches!(
-            session.submit(Submit {
+#[test]
+fn failed_reply_preserves_the_accepted_human_move() {
+    let now = Instant::now();
+    let mut session = session(42, Box::new(FailsOnce(true)), now);
+    let action = session.game.active_view().unwrap().legal_actions[0];
+    session
+        .submit(
+            Submit {
                 revision: 0,
                 action: action.into(),
-            }),
-            Err(Error::Internal)
-        ));
-        assert_eq!(
-            serde_json::to_value(session.snapshot("test")).unwrap(),
-            initial
-        );
-    }
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(session.revision(), 1);
+    assert!(session.deadline.is_none());
+
+    let result = session.ai_job("test".to_owned()).run();
+    session.complete_ai(result, now);
+    let snapshot = session.snapshot("test");
+    assert_eq!(snapshot.revision, 1);
+    assert_eq!(snapshot.actions[0].action, action.into());
+    assert!(matches!(snapshot.outcome, Some(End::ServerError)));
+}
+
+#[test]
+fn the_deadline_wins_at_thirty_seconds() {
+    let now = Instant::now();
+    let mut session = session(42, Box::new(AvoidSequences), now);
+    let legal = session.game.active_view().unwrap().legal_actions;
+    let action = legal[0];
+
+    assert!(matches!(
+        session.submit(
+            Submit {
+                revision: 0,
+                action: action.into()
+            },
+            now + TURN_TIME
+        ),
+        Err(Error::TurnExpired)
+    ));
+    assert_eq!(session.revision(), 0);
+    session.expire_turn(now + TURN_TIME);
+    let snapshot = session.snapshot("test");
+    assert!(snapshot.actions[0].timed_out);
+    assert!(
+        legal
+            .into_iter()
+            .any(|action| snapshot.actions[0].action == action.into())
+    );
+    assert!(session.deadline.is_none());
+    assert!(matches!(
+        session.submit(
+            Submit {
+                revision: 0,
+                action: action.into()
+            },
+            now + TURN_TIME
+        ),
+        Err(Error::StaleRevision)
+    ));
+
+    let result = session.ai_job("test".to_owned()).run();
+    session.complete_ai(result, now + TURN_TIME + Duration::from_secs(1));
+    assert_eq!(
+        session.deadline,
+        Some(now + TURN_TIME * 2 + Duration::from_secs(1))
+    );
 }
 
 #[derive(Clone)]
@@ -89,11 +147,8 @@ fn turn_processing_handles_exchanges_passes_and_rule_outcomes() {
         (0, Box::new(HeuristicAgent::new(0)) as Box<dyn MatchPolicy>),
         (7, Box::new(AvoidSequences)),
     ] {
-        let mut session = Session {
-            game: game(seed, 512),
-            human: Player::One,
-            policy,
-        };
+        let now = Instant::now();
+        let mut session = session(seed, policy, now);
         while let Some(view) = session.game.active_view() {
             assert_eq!(view.player, Player::One);
             let action = if seed == 7 {
@@ -103,11 +158,18 @@ fn turn_processing_handles_exchanges_passes_and_rule_outcomes() {
             };
             let revision = session.game.action_count();
             session
-                .submit(Submit {
-                    revision,
-                    action: action.into(),
-                })
+                .submit(
+                    Submit {
+                        revision,
+                        action: action.into(),
+                    },
+                    now + Duration::from_secs(5),
+                )
                 .unwrap();
+            if session.needs_ai() {
+                let result = session.ai_job("test".to_owned()).run();
+                session.complete_ai(result, now);
+            }
             let applied = &session.game.recorded_actions().unwrap()[revision..];
             assert_eq!(
                 applied[0],
@@ -123,6 +185,7 @@ fn turn_processing_handles_exchanges_passes_and_rule_outcomes() {
                     assert_eq!(applied.len(), 1);
                     assert_eq!(session.game.current_player(), Some(Player::One));
                     assert!(session.snapshot("test").exchanged_this_turn);
+                    assert_eq!(session.deadline, Some(now + TURN_TIME));
                 }
                 Action::Pass => human_pass = true,
                 Action::Play { .. } => {}
@@ -151,4 +214,47 @@ fn turn_processing_handles_exchanges_passes_and_rule_outcomes() {
     }
 
     assert!(human_exchange && ai_exchange && human_pass && ai_pass);
+}
+
+#[test]
+fn auto_play_continues_after_a_forced_exchange() {
+    let now = Instant::now();
+    let mut session = session(7, Box::new(AvoidSequences), now);
+
+    while let Some(view) = session.game.active_view() {
+        if view
+            .legal_actions
+            .iter()
+            .all(|action| matches!(action, Action::Exchange(_)))
+        {
+            let start = session.revision();
+            session.expire_turn(now + TURN_TIME);
+            let snapshot = session.snapshot("test");
+            let timed = &snapshot.actions[start..];
+            assert_eq!(timed.len(), 2);
+            assert!(matches!(timed[0].action, WireAction::Exchange { .. }));
+            assert!(matches!(
+                timed[1].action,
+                WireAction::Play { .. } | WireAction::Pass {}
+            ));
+            assert!(timed.iter().all(|action| action.timed_out));
+            return;
+        }
+        let action = AvoidSequences.choose_action(&view).unwrap();
+        session
+            .submit(
+                Submit {
+                    revision: session.revision(),
+                    action: action.into(),
+                },
+                now,
+            )
+            .unwrap();
+        if session.needs_ai() {
+            let result = session.ai_job("test".to_owned()).run();
+            session.complete_ai(result, now);
+        }
+    }
+
+    panic!("the test deal did not reach a forced exchange");
 }

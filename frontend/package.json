@@ -1,1 +1,1 @@
-{"name":"sequence-table","private":true,"type":"module","scripts":{"dev":"vite dev","build":"vite build","preview":"vite preview","start":"node build"},"devDependencies":{"@sveltejs/adapter-node":"^5","@sveltejs/kit":"^2","@sveltejs/vite-plugin-svelte":"^6","svelte":"^5","vite":"^7"}}
+{"name":"sequence-table","private":true,"type":"module","scripts":{"dev":"vite dev","build":"vite build","preview":"vite preview","start":"node server.js"},"devDependencies":{"@sveltejs/adapter-node":"^5","@sveltejs/kit":"^2","@sveltejs/vite-plugin-svelte":"^6","svelte":"^5","vite":"^7"}}

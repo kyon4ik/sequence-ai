@@ -36,6 +36,7 @@ services:
       SOCKET_PATH: /run/sequence/frontend.sock
       ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
       SEQUENCE_API_ORIGIN: http://server:8080
+      BODY_SIZE_LIMIT: 4K
     volumes:
       - type: bind
         source: ${FRONTEND_SOCKET_DIR:?Set FRONTEND_SOCKET_DIR}

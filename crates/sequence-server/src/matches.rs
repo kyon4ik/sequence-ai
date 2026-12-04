@@ -1,14 +1,14 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
+use sequence_agents::RandomAgent;
 use sequence_game::{Action, BOARD_SIZE, GameConfig, Outcome, Player, Position, Space};
 use sequence_match::{AppliedAction, Match, MatchConfig, MatchEnd};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 
 use crate::agents::{MatchPolicy, Registry};
 
@@ -20,30 +20,41 @@ pub enum Error {
     StaleRevision,
     Finished,
     IllegalAction,
-    Capacity,
+    QueueFull,
+    Busy,
+    Waiting,
+    AiTurn,
+    TurnExpired,
     Internal,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
-    opponent: String,
+    pub opponent: String,
     #[serde(default)]
-    human_seat: usize,
+    pub human_seat: usize,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submit {
-    revision: usize,
+    pub revision: usize,
     action: WireAction,
 }
 
 #[derive(Serialize)]
 pub struct Created {
-    token: String,
+    pub token: String,
     #[serde(rename = "match")]
-    snapshot: Snapshot,
+    pub snapshot: StateView,
+}
+
+#[derive(Serialize)]
+pub struct StateView {
+    #[serde(flatten)]
+    pub snapshot: Arc<Snapshot>,
+    pub turn_remaining_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -72,14 +83,16 @@ impl From<Action> for WireAction {
 #[derive(Serialize)]
 struct RecordedAction {
     player: usize,
+    timed_out: bool,
     #[serde(flatten)]
     action: WireAction,
 }
 
-impl From<AppliedAction> for RecordedAction {
-    fn from(applied: AppliedAction) -> Self {
+impl RecordedAction {
+    fn new(applied: AppliedAction, timed_out: bool) -> Self {
         Self {
             player: applied.player.index(),
+            timed_out,
             action: applied.action.into(),
         }
     }
@@ -91,6 +104,7 @@ enum End {
     Win { winner: usize },
     Draw,
     ActionLimit,
+    ServerError,
 }
 
 impl From<MatchEnd> for End {
@@ -110,7 +124,7 @@ pub struct Snapshot {
     id: String,
     opponent: String,
     human_seat: usize,
-    revision: usize,
+    pub revision: usize,
     board: Vec<Option<String>>,
     chips: Vec<Option<usize>>,
     sequences: [Vec<Vec<usize>>; 2],
@@ -126,57 +140,155 @@ pub struct Snapshot {
     actions: Vec<RecordedAction>,
 }
 
-#[derive(Clone)]
-struct Session<'a> {
+pub const TURN_TIME: Duration = Duration::from_secs(30);
+
+pub struct Session<'a> {
     game: Match,
     human: Player,
-    policy: Box<dyn MatchPolicy + 'a>,
+    policy: Option<Box<dyn MatchPolicy + 'a>>,
+    random: RandomAgent,
+    timed_out: Vec<usize>,
+    pub deadline: Option<Instant>,
+    failed: bool,
 }
 
-impl Session<'_> {
-    fn run_ai(&mut self) -> Result<(), Error> {
-        while self.game.current_player() == Some(self.human.opponent()) {
-            match catch_unwind(AssertUnwindSafe(|| {
-                self.game.step_policy(&mut *self.policy)
-            })) {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    eprintln!("AI action failed: {error}");
-                    return Err(Error::Internal);
-                }
-                Err(_) => return Err(Error::Internal),
-            }
-        }
-        Ok(())
+impl<'a> Session<'a> {
+    pub fn new(
+        agents: &Registry<'a>,
+        request: &Create,
+        action_limit: NonZeroUsize,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        let human = match request.human_seat {
+            0 => Player::One,
+            1 => Player::Two,
+            _ => return Err(Error::InvalidSeat),
+        };
+        let shuffle_seed = u64::from_ne_bytes(random_bytes()?);
+        let policy_seed = u64::from_ne_bytes(random_bytes()?);
+        let timeout_seed = u64::from_ne_bytes(random_bytes()?);
+        let policy = agents
+            .build(&request.opponent, policy_seed)
+            .ok_or(Error::UnknownOpponent)?;
+
+        let mut policies = ["human".to_owned(), "human".to_owned()];
+        policies[human.opponent().index()] = request.opponent.clone();
+        let mut policy_seeds = [None; 2];
+        policy_seeds[human.index()] = Some(timeout_seed);
+        policy_seeds[human.opponent().index()] = Some(policy_seed);
+        let game = Match::new(
+            MatchConfig {
+                game: GameConfig {
+                    shuffle_seed,
+                    starting_player: Player::One,
+                    policies,
+                },
+                policy_seeds,
+                action_limit,
+            },
+            true,
+        );
+
+        let mut session = Self {
+            game,
+            human,
+            policy: Some(policy),
+            random: RandomAgent::new(timeout_seed),
+            timed_out: Vec::new(),
+            deadline: None,
+            failed: false,
+        };
+        session.update_clock(now);
+        Ok(session)
     }
 
-    fn submit(&mut self, request: Submit) -> Result<(), Error> {
-        if request.revision != self.game.action_count() {
+    pub fn revision(&self) -> usize {
+        self.game.action_count()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.failed || self.game.end().is_some()
+    }
+
+    pub fn submit(&mut self, request: Submit, now: Instant) -> Result<(), Error> {
+        if request.revision != self.revision() {
             return Err(Error::StaleRevision);
         }
-        if self.game.end().is_some() {
+        if self.finished() {
             return Err(Error::Finished);
         }
-        let view = self.game.game().view(self.human);
-        let action = view
+        let deadline = self.deadline.ok_or(Error::AiTurn)?;
+        if now >= deadline {
+            return Err(Error::TurnExpired);
+        }
+        let action = self
+            .game
+            .game()
+            .view(self.human)
             .legal_actions
             .into_iter()
             .find(|&action| WireAction::from(action) == request.action)
             .ok_or(Error::IllegalAction)?;
 
-        // A failed AI reply leaves both the rules state and the policy RNG unchanged.
-        let mut next = self.clone();
-        next.game
+        self.game
             .step(self.human, action)
             .map_err(|_| Error::Internal)?;
-        next.run_ai()?;
-        *self = next;
+        self.update_clock(now);
         Ok(())
     }
 
-    fn snapshot(&self, id: &str) -> Snapshot {
+    pub fn expire_turn(&mut self, now: Instant) {
+        while self.game.current_player() == Some(self.human) {
+            let revision = self.revision();
+            if let Err(error) = self.game.step_policy(&mut self.random) {
+                eprintln!("timeout action failed: {error}");
+                self.failed = true;
+                break;
+            }
+            self.timed_out.push(revision);
+        }
+        self.update_clock(now);
+    }
+
+    fn update_clock(&mut self, now: Instant) {
+        if !self.finished() && self.game.current_player() == Some(self.human) {
+            self.deadline.get_or_insert(now + TURN_TIME);
+        } else {
+            self.deadline = None;
+        }
+    }
+
+    pub fn needs_ai(&self) -> bool {
+        !self.finished() && self.deadline.is_none() && self.policy.is_some()
+    }
+
+    pub fn ai_job(&mut self, id: String) -> AiJob<'a> {
+        AiJob {
+            id,
+            revision: self.revision(),
+            game: self.game.clone(),
+            policy: self.policy.take().expect("AI turn has an available policy"),
+            opponent: self.human.opponent(),
+        }
+    }
+
+    pub fn complete_ai(&mut self, result: AiResult<'a>, now: Instant) {
+        if result.succeeded {
+            self.game = result.job.game;
+            self.policy = Some(result.job.policy);
+        } else {
+            self.failed = true;
+        }
+        self.update_clock(now);
+    }
+
+    pub fn snapshot(&self, id: &str) -> Snapshot {
         let view = self.game.game().view(self.human);
-        let current_player = self.game.current_player();
+        let current_player = if self.failed {
+            None
+        } else {
+            self.game.current_player()
+        };
         let (board, chips) = Position::all()
             .map(|position| match view.board.space(position) {
                 Space::Corner => (None, None),
@@ -205,7 +317,11 @@ impl Session<'_> {
             current_player: current_player.map(Player::index),
             consecutive_passes: view.consecutive_passes,
             exchanged_this_turn: view.exchanged_this_turn,
-            outcome: self.game.end().map(Into::into),
+            outcome: if self.failed {
+                Some(End::ServerError)
+            } else {
+                self.game.end().map(Into::into)
+            },
             hand: view.hand.iter().map(ToString::to_string).collect(),
             legal_actions: if current_player == Some(self.human) {
                 view.legal_actions.into_iter().map(Into::into).collect()
@@ -218,7 +334,10 @@ impl Session<'_> {
                 .expect("interactive matches record their actions")
                 .iter()
                 .copied()
-                .map(Into::into)
+                .enumerate()
+                .map(|(index, action)| {
+                    RecordedAction::new(action, self.timed_out.binary_search(&index).is_ok())
+                })
                 .collect(),
         }
     }
@@ -228,118 +347,39 @@ fn cell_index(position: Position) -> usize {
     position.row() * BOARD_SIZE + position.column()
 }
 
-struct MatchEntry<'a> {
-    token: String,
-    session: Mutex<Option<Session<'a>>>,
+pub struct AiJob<'a> {
+    pub id: String,
+    pub revision: usize,
+    game: Match,
+    policy: Box<dyn MatchPolicy + 'a>,
+    opponent: Player,
 }
 
-pub struct Matches<'a> {
-    entries: Mutex<HashMap<String, Arc<MatchEntry<'a>>>>,
-    capacity: usize,
-    action_limit: NonZeroUsize,
+pub struct AiResult<'a> {
+    pub job: AiJob<'a>,
+    succeeded: bool,
 }
 
-impl<'a> Matches<'a> {
-    pub fn new(capacity: NonZeroUsize, action_limit: NonZeroUsize) -> Self {
-        Self {
-            entries: Mutex::default(),
-            capacity: capacity.get(),
-            action_limit,
-        }
-    }
-
-    pub fn create(&self, agents: &Registry<'a>, request: Create) -> Result<Created, Error> {
-        let human = match request.human_seat {
-            0 => Player::One,
-            1 => Player::Two,
-            _ => return Err(Error::InvalidSeat),
-        };
-        if self.entries.lock().expect("match registry").len() >= self.capacity {
-            return Err(Error::Capacity);
-        }
-
-        let shuffle_seed = u64::from_ne_bytes(random_bytes()?);
-        let policy_seed = u64::from_ne_bytes(random_bytes()?);
-        let policy = agents
-            .build(&request.opponent, policy_seed)
-            .ok_or(Error::UnknownOpponent)?;
-        let mut policies = ["human".to_owned(), "human".to_owned()];
-        policies[human.opponent().index()] = request.opponent;
-        let mut policy_seeds = [None; 2];
-        policy_seeds[human.opponent().index()] = Some(policy_seed);
-        let game = Match::new(
-            MatchConfig {
-                game: GameConfig {
-                    shuffle_seed,
-                    starting_player: Player::One,
-                    policies,
-                },
-                policy_seeds,
-                action_limit: self.action_limit,
-            },
-            true,
-        );
-
-        let mut session = Session {
-            game,
-            human,
-            policy,
-        };
-        session.run_ai()?;
-        let token = hex::encode(random_bytes::<32>()?);
-        let snapshot = loop {
-            let id = hex::encode(random_bytes::<16>()?);
-            let snapshot = session.snapshot(&id);
-            let mut entries = self.entries.lock().expect("match registry");
-            if entries.len() >= self.capacity {
-                return Err(Error::Capacity);
+impl<'a> AiJob<'a> {
+    pub fn run(mut self) -> AiResult<'a> {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            while self.game.current_player() == Some(self.opponent) {
+                self.game.step_policy(&mut *self.policy)?;
             }
-            if let Entry::Vacant(slot) = entries.entry(id) {
-                slot.insert(Arc::new(MatchEntry {
-                    token: token.clone(),
-                    session: Mutex::new(Some(session)),
-                }));
-                break snapshot;
-            }
-        };
-
-        Ok(Created { token, snapshot })
-    }
-
-    fn entry(&self, id: &str, token: &str) -> Result<Arc<MatchEntry<'a>>, Error> {
-        let entries = self.entries.lock().expect("match registry");
-        let entry = entries.get(id).ok_or(Error::NotFound)?;
-        if !bool::from(entry.token.as_bytes().ct_eq(token.as_bytes())) {
-            return Err(Error::NotFound);
+            Ok::<_, sequence_match::MatchError>(())
+        }));
+        if let Ok(Err(error)) = &result {
+            eprintln!("AI action failed: {error}");
         }
-        Ok(Arc::clone(entry))
-    }
 
-    pub fn get(&self, id: &str, token: &str) -> Result<Snapshot, Error> {
-        let entry = self.entry(id, token)?;
-        let guard = entry.session.lock().expect("match session");
-        let session = guard.as_ref().ok_or(Error::NotFound)?;
-        Ok(session.snapshot(id))
-    }
-
-    pub fn submit(&self, id: &str, token: &str, request: Submit) -> Result<Snapshot, Error> {
-        let entry = self.entry(id, token)?;
-        let mut guard = entry.session.lock().expect("match session");
-        let session = guard.as_mut().ok_or(Error::NotFound)?;
-        session.submit(request)?;
-        Ok(session.snapshot(id))
-    }
-
-    pub fn delete(&self, id: &str, token: &str) -> Result<(), Error> {
-        let entry = self.entry(id, token)?;
-        let mut guard = entry.session.lock().expect("match session");
-        guard.take().ok_or(Error::NotFound)?;
-        self.entries.lock().expect("match registry").remove(id);
-        Ok(())
+        AiResult {
+            job: self,
+            succeeded: matches!(result, Ok(Ok(()))),
+        }
     }
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], Error> {
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| {
         eprintln!("could not get match randomness: {error}");
