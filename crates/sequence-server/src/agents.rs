@@ -1,5 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -12,6 +14,7 @@ use sequence_dqn::{
     search::{SearchPolicy, SearchSettings},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::Result;
 
@@ -47,37 +50,68 @@ impl PolicyConfig {
         }
     }
 
-    fn factory<'a>(self, models: &'a Checkpoints) -> Result<Factory<'a>> {
+    fn build<'a>(self, models: &'a Checkpoints) -> Result<(Factory<'a>, PolicyDetails)> {
         let device = &models.device;
         match self {
-            Self::Heuristic {} => Ok(Box::new(|seed| Box::new(HeuristicAgent::new(seed)))),
+            Self::Heuristic {} => Ok((
+                Box::new(|seed| Box::new(HeuristicAgent::new(seed))),
+                PolicyDetails::Heuristic,
+            )),
             Self::GreedyDqn {
                 checkpoint,
                 architecture,
             } => {
-                let network = &models.networks[&checkpoint];
+                let model = &models.networks[&checkpoint];
+                let network = &model.network;
+                let actual = network.architecture();
                 if let Some(expected) = architecture
-                    && network.architecture() != expected
+                    && actual != expected
                 {
                     return Err(format!(
-                        "checkpoint {} has architecture {:?}, expected {expected:?}",
+                        "checkpoint {} has architecture {actual:?}, expected {expected:?}",
                         checkpoint.display(),
-                        network.architecture()
                     )
                     .into());
                 }
-                Ok(Box::new(move |_| {
-                    Box::new(GreedyPolicy { network, device })
-                }))
+                Ok((
+                    Box::new(move |_| Box::new(GreedyPolicy { network, device })),
+                    PolicyDetails::GreedyDqn {
+                        checkpoint_sha256: model.sha256.clone(),
+                        architecture: actual,
+                    },
+                ))
             }
             Self::Ismcts { checkpoint, search } => {
-                let network = &models.networks[&checkpoint];
-                Ok(Box::new(move |seed| {
-                    Box::new(SearchPolicy::new(network, device, search, seed))
-                }))
+                let model = &models.networks[&checkpoint];
+                let network = &model.network;
+                Ok((
+                    Box::new(move |seed| {
+                        Box::new(SearchPolicy::new(network, device, search, seed))
+                    }),
+                    PolicyDetails::Ismcts {
+                        checkpoint_sha256: model.sha256.clone(),
+                        architecture: network.architecture(),
+                        search,
+                    },
+                ))
             }
         }
     }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyDetails {
+    Heuristic,
+    GreedyDqn {
+        checkpoint_sha256: String,
+        architecture: Architecture,
+    },
+    Ismcts {
+        checkpoint_sha256: String,
+        architecture: Architecture,
+        search: SearchSettings,
+    },
 }
 
 pub trait MatchPolicy: Policy + DynClone + Send {}
@@ -94,11 +128,18 @@ pub struct Agent<'a> {
     name: String,
     #[serde(skip)]
     factory: Factory<'a>,
+    #[serde(skip)]
+    details: PolicyDetails,
+}
+
+struct Checkpoint {
+    network: Network,
+    sha256: String,
 }
 
 pub struct Checkpoints {
     device: Device,
-    networks: BTreeMap<PathBuf, Network>,
+    networks: BTreeMap<PathBuf, Checkpoint>,
 }
 
 impl Checkpoints {
@@ -135,13 +176,22 @@ impl Checkpoints {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     networks.entry(checkpoint.clone())
                 {
+                    let mut hash = Sha256::new();
+                    File::open(&checkpoint)
+                        .and_then(|mut file| io::copy(&mut file, &mut hash))
+                        .map_err(|error| {
+                            format!("could not hash {}: {error}", checkpoint.display())
+                        })?;
                     let network = Network::load(checkpoint, &device).map_err(|error| {
                         format!(
                             "could not load checkpoint {}: {error}",
                             checkpoint.display()
                         )
                     })?;
-                    slot.insert(network);
+                    slot.insert(Checkpoint {
+                        network,
+                        sha256: hex::encode(hash.finalize()),
+                    });
                 }
             }
         }
@@ -157,10 +207,12 @@ impl<'a> Registry<'a> {
         let agents = entries
             .into_iter()
             .map(|entry| {
+                let (factory, details) = entry.policy.build(models)?;
                 Ok(Agent {
                     id: entry.id,
                     name: entry.name,
-                    factory: entry.policy.factory(models)?,
+                    factory,
+                    details,
                 })
             })
             .collect::<Result<_>>()?;
@@ -172,13 +224,18 @@ impl<'a> Registry<'a> {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|agent| agent.id == id)
+        self.find(id).is_some()
     }
 
     pub fn build(&self, id: &str, seed: u64) -> Option<Box<dyn MatchPolicy + 'a>> {
-        self.0
-            .iter()
-            .find(|agent| agent.id == id)
-            .map(|agent| (agent.factory)(seed))
+        self.find(id).map(|agent| (agent.factory)(seed))
+    }
+
+    pub fn details(&self, id: &str) -> Option<&PolicyDetails> {
+        self.find(id).map(|agent| &agent.details)
+    }
+
+    fn find(&self, id: &str) -> Option<&Agent<'a>> {
+        self.0.iter().find(|agent| agent.id == id)
     }
 }

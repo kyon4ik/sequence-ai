@@ -98,9 +98,9 @@ impl RecordedAction {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum End {
+pub enum End {
     Win { winner: usize },
     Draw,
     ActionLimit,
@@ -206,8 +206,38 @@ impl<'a> Session<'a> {
         self.game.action_count()
     }
 
+    pub fn config(&self) -> &MatchConfig {
+        self.game.config()
+    }
+
+    pub fn human_seat(&self) -> usize {
+        self.human.index()
+    }
+
+    pub fn opponent(&self) -> &str {
+        &self.config().game.policies[self.human.opponent().index()]
+    }
+
+    pub fn history(&self) -> impl Iterator<Item = (AppliedAction, bool)> {
+        self.game
+            .recorded_actions()
+            .expect("interactive matches record their actions")
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, action)| (action, self.timed_out.binary_search(&index).is_ok()))
+    }
+
+    pub fn outcome(&self) -> Option<End> {
+        if self.failed {
+            Some(End::ServerError)
+        } else {
+            self.game.end().map(Into::into)
+        }
+    }
+
     pub fn finished(&self) -> bool {
-        self.failed || self.game.end().is_some()
+        self.outcome().is_some()
     }
 
     pub fn submit(&mut self, request: Submit, now: Instant) -> Result<(), Error> {
@@ -240,8 +270,7 @@ impl<'a> Session<'a> {
     pub fn expire_turn(&mut self, now: Instant) {
         while self.game.current_player() == Some(self.human) {
             let revision = self.revision();
-            if let Err(error) = self.game.step_policy(&mut self.random) {
-                eprintln!("timeout action failed: {error}");
+            if self.game.step_policy(&mut self.random).is_err() {
                 self.failed = true;
                 break;
             }
@@ -298,8 +327,8 @@ impl<'a> Session<'a> {
 
         Snapshot {
             id: id.to_owned(),
-            opponent: self.game.config().game.policies[self.human.opponent().index()].clone(),
-            human_seat: self.human.index(),
+            opponent: self.opponent().to_owned(),
+            human_seat: self.human_seat(),
             revision: self.game.action_count(),
             board,
             chips,
@@ -317,11 +346,7 @@ impl<'a> Session<'a> {
             current_player: current_player.map(Player::index),
             consecutive_passes: view.consecutive_passes,
             exchanged_this_turn: view.exchanged_this_turn,
-            outcome: if self.failed {
-                Some(End::ServerError)
-            } else {
-                self.game.end().map(Into::into)
-            },
+            outcome: self.outcome(),
             hand: view.hand.iter().map(ToString::to_string).collect(),
             legal_actions: if current_player == Some(self.human) {
                 view.legal_actions.into_iter().map(Into::into).collect()
@@ -329,15 +354,8 @@ impl<'a> Session<'a> {
                 Vec::new()
             },
             actions: self
-                .game
-                .recorded_actions()
-                .expect("interactive matches record their actions")
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(index, action)| {
-                    RecordedAction::new(action, self.timed_out.binary_search(&index).is_ok())
-                })
+                .history()
+                .map(|(action, timed_out)| RecordedAction::new(action, timed_out))
                 .collect(),
         }
     }
@@ -368,13 +386,14 @@ impl<'a> AiJob<'a> {
             }
             Ok::<_, sequence_match::MatchError>(())
         }));
-        if let Ok(Err(error)) = &result {
-            eprintln!("AI action failed: {error}");
+        let succeeded = matches!(result, Ok(Ok(())));
+        if !succeeded {
+            tracing::error!(match_id = %self.id, revision = self.revision, panicked = result.is_err(), "AI turn failed");
         }
 
         AiResult {
             job: self,
-            succeeded: matches!(result, Ok(Ok(()))),
+            succeeded,
         }
     }
 }
@@ -382,7 +401,7 @@ impl<'a> AiJob<'a> {
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| {
-        eprintln!("could not get match randomness: {error}");
+        tracing::error!(%error, "could not get match randomness");
         Error::Internal
     })?;
     Ok(bytes)

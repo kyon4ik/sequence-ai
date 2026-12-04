@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Serialize;
@@ -11,8 +11,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     agents::Registry,
+    archive::{self, Archive, EndReason, GameRecord},
     matches::{
-        AiJob, AiResult, Create, Created, Error, Session, Snapshot, StateView, Submit, random_bytes,
+        AiJob, AiResult, Create, Created, End, Error, Session, Snapshot, StateView, Submit,
+        random_bytes,
     },
 };
 
@@ -113,6 +115,7 @@ impl Entry<'_> {
 struct Active<'a> {
     session: Session<'a>,
     snapshot: Arc<Snapshot>,
+    started_at: SystemTime,
     last_seen: Instant,
 }
 
@@ -124,6 +127,7 @@ pub struct Matches<'registry, 'a> {
     waiting: VecDeque<String>,
     finished: VecDeque<String>,
     ai_ready: VecDeque<String>,
+    archive: Option<mpsc::Sender<GameRecord>>,
 }
 
 impl<'registry, 'a> Matches<'registry, 'a> {
@@ -140,20 +144,29 @@ impl<'registry, 'a> Matches<'registry, 'a> {
             waiting: VecDeque::new(),
             finished: VecDeque::new(),
             ai_ready: VecDeque::new(),
+            archive: None,
         }
     }
 
     pub fn run(
-        self,
+        mut self,
         runtime: &tokio::runtime::Runtime,
+        archive: Option<Archive>,
         serve_http: impl AsyncFnOnce(Requests) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let (moves, move_requests) = mpsc::channel(128);
-        let (other, other_requests) = mpsc::channel(256);
-        let (jobs, mut job_queue) = mpsc::channel::<AiJob<'a>>(1);
-        let (finished, results) = mpsc::channel(1);
-
         std::thread::scope(|scope| {
+            if let Some(archive) = archive {
+                let (sender, receiver) = mpsc::channel(archive::QUEUE_CAPACITY);
+                std::thread::Builder::new()
+                    .name("sequence-archive".into())
+                    .spawn_scoped(scope, move || archive.run(receiver))?;
+                self.archive = Some(sender);
+            }
+
+            let (moves, move_requests) = mpsc::channel(128);
+            let (other, other_requests) = mpsc::channel(256);
+            let (jobs, mut job_queue) = mpsc::channel::<AiJob<'a>>(1);
+            let (finished, results) = mpsc::channel(1);
             std::thread::Builder::new()
                 .name("sequence-ai".into())
                 .spawn_scoped(scope, move || {
@@ -258,7 +271,7 @@ impl<'registry, 'a> Matches<'registry, 'a> {
             })
         {
             if self.entries[&id].expired(now) {
-                self.remove(&id);
+                self.remove(&id, EndReason::Inactive);
             } else if matches!(self.entries[&id].state, State::Waiting { .. }) {
                 let status = self.queue_status(&id, token, now)?;
                 return Ok(Admission::Queued(Ticket {
@@ -321,11 +334,14 @@ impl<'registry, 'a> Matches<'registry, 'a> {
     }
 
     fn start(&self, id: &str, request: &Create, now: Instant) -> Result<Box<Active<'a>>, Error> {
+        let started_at = SystemTime::now();
         let session = Session::new(self.agents, request, self.action_limit, now)?;
         let snapshot = Arc::new(session.snapshot(id));
+        tracing::info!(match_id = id, opponent = %request.opponent, human_seat = request.human_seat, "game started");
         Ok(Box::new(Active {
             session,
             snapshot,
+            started_at,
             last_seen: now,
         }))
     }
@@ -444,9 +460,17 @@ impl<'registry, 'a> Matches<'registry, 'a> {
         match active.session.submit(request, now) {
             Ok(()) => {}
             Err(Error::TurnExpired) => {
-                active.session.expire_turn(now);
+                active.expire_turn(id, now);
                 self.refresh(id, now);
                 return Err(Error::TurnExpired);
+            }
+            Err(Error::Internal) => {
+                tracing::error!(
+                    match_id = id,
+                    revision = active.session.revision(),
+                    "human action failed"
+                );
+                return Err(Error::Internal);
             }
             Err(error) => return Err(error),
         }
@@ -458,18 +482,21 @@ impl<'registry, 'a> Matches<'registry, 'a> {
         if waiting != matches!(state, State::Waiting { .. }) {
             return Err(Error::NotFound);
         }
-        self.remove(id);
+        self.remove(id, EndReason::Quit);
         self.promote(now);
         Ok(())
     }
 
-    fn remove(&mut self, id: &str) {
+    fn remove(&mut self, id: &str, end: EndReason) {
         match self.entries.remove(id).map(|entry| entry.state) {
             Some(State::Waiting {
                 reservation: None, ..
             }) => self.waiting.retain(|waiting| waiting != id),
             Some(State::Finished { .. }) => self.finished.retain(|finished| finished != id),
-            Some(State::Active(_)) => self.ai_ready.retain(|ready| ready != id),
+            Some(State::Active(active)) => {
+                active.end(id, end, self.agents, self.archive.as_ref());
+                self.ai_ready.retain(|ready| ready != id);
+            }
             _ => {}
         }
     }
@@ -499,7 +526,13 @@ impl<'registry, 'a> Matches<'registry, 'a> {
         };
         active.snapshot = Arc::new(active.session.snapshot(id));
         let view = active.view(now);
-        if active.session.finished() {
+        if let Some(end) = active.session.outcome() {
+            active.end(
+                id,
+                EndReason::Finished(end),
+                self.agents,
+                self.archive.as_ref(),
+            );
             entry.state = State::Finished {
                 snapshot: Arc::clone(&view.snapshot),
                 until: now + FINISHED_RETENTION,
@@ -540,13 +573,13 @@ impl<'registry, 'a> Matches<'registry, 'a> {
                     .deadline
                     .is_some_and(|deadline| now >= deadline)
             {
-                active.session.expire_turn(now);
+                active.expire_turn(id, now);
                 timed_out.push(id.clone());
             }
         }
 
         for id in expired {
-            self.remove(&id);
+            self.remove(&id, EndReason::Inactive);
         }
         for id in timed_out {
             self.refresh(&id, now);
@@ -556,6 +589,61 @@ impl<'registry, 'a> Matches<'registry, 'a> {
 }
 
 impl Active<'_> {
+    fn expire_turn(&mut self, id: &str, now: Instant) {
+        tracing::info!(
+            match_id = id,
+            revision = self.session.revision(),
+            "human turn timed out"
+        );
+        self.session.expire_turn(now);
+        if matches!(self.session.outcome(), Some(End::ServerError)) {
+            tracing::error!(
+                match_id = id,
+                revision = self.session.revision(),
+                "timeout action failed"
+            );
+        }
+    }
+
+    fn end(
+        &self,
+        id: &str,
+        end: EndReason,
+        agents: &Registry<'_>,
+        archive: Option<&mpsc::Sender<GameRecord>>,
+    ) {
+        let opponent = self.session.opponent();
+        tracing::info!(
+            match_id = id,
+            opponent,
+            reason = end.label(),
+            winner_seat = end.winner(),
+            action_count = self.session.revision(),
+            "game ended"
+        );
+
+        if let Some(archive) = archive {
+            let game = GameRecord {
+                id: id.to_owned(),
+                opponent_id: opponent.to_owned(),
+                human_seat: self.session.human_seat(),
+                started_at: self.started_at,
+                ended_at: SystemTime::now(),
+                end,
+                config: self.session.config().clone(),
+                policy: agents.details(opponent).expect("active opponent").clone(),
+                moves: archive::pack_moves(self.session.history()),
+            };
+            if let Err(error) = archive.try_send(game) {
+                let reason = match error {
+                    mpsc::error::TrySendError::Full(_) => "archive queue is full",
+                    mpsc::error::TrySendError::Closed(_) => "archive writer stopped",
+                };
+                tracing::error!(match_id = id, reason, "could not queue game for saving");
+            }
+        }
+    }
+
     fn view(&self, now: Instant) -> StateView {
         StateView {
             snapshot: Arc::clone(&self.snapshot),
@@ -584,6 +672,52 @@ mod tests {
             panic!("expected a ticket")
         };
         ticket
+    }
+
+    #[test]
+    fn inactivity_archives_the_accepted_timeout_actions() {
+        let mut config = serde_json::from_str::<Vec<_>>(
+            r#"[{"id":"heuristic", "name":"Heuristic", "policy":{"kind":"heuristic"}}]"#,
+        )
+        .unwrap();
+        let models = Checkpoints::load(std::path::Path::new("."), &mut config).unwrap();
+        let registry = Registry::new(config, &models).unwrap();
+        let mut matches = Matches::new(
+            &registry,
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(512).unwrap(),
+        );
+        let (archive, mut records) = mpsc::channel(1);
+        matches.archive = Some(archive);
+        let now = Instant::now();
+        assert!(matches!(
+            matches.open(request(), None, now),
+            Ok(Admission::Created(_))
+        ));
+        let id = matches.entries.keys().next().unwrap().clone();
+
+        matches.sweep(now + crate::matches::TURN_TIME);
+        assert!(records.try_recv().is_err());
+        let State::Active(active) = &matches.entries[&id].state else {
+            panic!("expected active game")
+        };
+        let revision = active.session.revision();
+        assert!(revision > 0);
+
+        matches.sweep(now + INACTIVITY);
+        let game = records.try_recv().unwrap();
+        assert_eq!(game.id, id);
+        assert_eq!(game.end.label(), "inactive");
+        assert_eq!(game.moves.len(), 2 * revision);
+        assert!(
+            game.moves
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|action| action[0] & 0x80 != 0)
+        );
+        matches.sweep(now + INACTIVITY);
+        assert!(records.try_recv().is_err());
     }
 
     #[test]
