@@ -1,3 +1,4 @@
+mod admission;
 mod agents;
 mod http;
 mod matches;
@@ -14,8 +15,8 @@ use clap::Parser;
 use serde::Deserialize;
 
 use crate::{
+    admission::{MAX_SEATS, Matches},
     agents::{AgentConfig, Checkpoints, Registry},
-    matches::Matches,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -45,7 +46,7 @@ fn default_bind() -> SocketAddr {
 }
 
 fn default_capacity() -> NonZeroUsize {
-    NonZeroUsize::new(256).unwrap()
+    NonZeroUsize::new(MAX_SEATS).unwrap()
 }
 
 fn default_action_limit() -> NonZeroUsize {
@@ -58,11 +59,14 @@ fn run(path: &Path) -> Result<()> {
             .map_err(|error| format!("could not open {}: {error}", path.display()))?,
     )
     .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global()?;
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let checkpoints = Checkpoints::load(directory, &mut config.agents)?;
     let agents = Registry::new(config.agents, &checkpoints)?;
-    let matches = Matches::new(config.max_matches, config.action_limit);
-    http::serve(config.bind, &agents, &matches)
+    let matches = Matches::new(&agents, config.max_matches, config.action_limit);
+    http::serve(config.bind, &agents, matches)
 }
 
 fn main() -> ExitCode {

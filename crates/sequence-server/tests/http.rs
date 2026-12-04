@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use burn::tensor::Device;
@@ -65,7 +65,11 @@ fn configured_agents_play_over_http() {
         .into_iter()
         .enumerate()
         .map(|(i, opponent)| {
-            let game = create(&address, opponent, i % 2);
+            let mut game = create(&address, opponent, i % 2);
+            if i % 2 == 1 {
+                assert_eq!(game["match"]["turn_remaining_ms"], Value::Null);
+                game["match"] = settled(&address, &game);
+            }
             assert_eq!(game["match"]["opponent"], opponent);
             let state = &game["match"];
             assert_eq!(state["revision"], i % 2);
@@ -80,21 +84,34 @@ fn configured_agents_play_over_http() {
             let path = match_path(&game);
             let token = token(&game);
             let current = request(&address, "GET", &path, Some(token), None);
-            assert_eq!(&current.body, state);
+            assert_eq!(current.body["revision"], state["revision"]);
+            assert!(current.body["turn_remaining_ms"].as_u64().unwrap() <= 30_000);
 
             game
         })
         .collect();
 
+    let queue_token = "a".repeat(64);
+    let join = json!({"opponent":"heuristic"});
     let full = request(
         &address,
         "POST",
         "/api/matches",
-        None,
-        Some(&json!({"opponent":"heuristic"})),
+        Some(&queue_token),
+        Some(&join),
     );
-    assert_eq!(full.status, 503);
-    assert_eq!(full.body["code"], "capacity_exhausted");
+    assert_eq!(full.status, 202);
+    assert_eq!(full.body["position"], 1);
+    let retried = request(
+        &address,
+        "POST",
+        "/api/matches",
+        Some(&queue_token),
+        Some(&join),
+    );
+    assert_eq!(retried.status, 202);
+    assert_eq!(retried.body, full.body);
+    let queued_path = format!("/api/queue/{}", full.body["ticket_id"].as_str().unwrap());
 
     let first = &games[0];
     let other = &games[1];
@@ -126,10 +143,14 @@ fn configured_agents_play_over_http() {
         .status,
         422
     );
-    assert_eq!(
-        request(&address, "GET", &first_path, Some(token(first)), None).body,
-        first["match"]
+    let unchanged = request(
+        &address,
+        "GET",
+        &format!("{first_path}?since=0"),
+        Some(token(first)),
+        None,
     );
+    assert_eq!(unchanged.status, 204);
 
     let replies = thread::scope(|scope| {
         let one =
@@ -158,13 +179,18 @@ fn configured_agents_play_over_http() {
         (retry, one)
     };
     assert_eq!(accepted.status, 200);
-    assert_eq!(accepted.body["revision"], 2);
+    assert_eq!(accepted.body["revision"], 1);
+    assert_eq!(accepted.body["current_player"], 1);
     assert_eq!(stale.status, 409);
     assert_eq!(stale.body["code"], "stale_revision");
     assert_eq!(second.status, 200);
-    assert_eq!(second.body["outcome"], json!({"kind":"action_limit"}));
-    assert_eq!(second.body["current_player"], Value::Null);
-    assert_eq!(second.body["legal_actions"], json!([]));
+    assert_eq!(second.body["revision"], 2);
+    let finished_state = settled(&address, other);
+    assert_eq!(finished_state["outcome"], json!({"kind":"action_limit"}));
+    assert_eq!(finished_state["current_player"], Value::Null);
+    assert_eq!(finished_state["legal_actions"], json!([]));
+    let promoted = request(&address, "GET", &queued_path, Some(&queue_token), None);
+    assert_eq!(promoted.body["position"], 0);
     let finished = request(
         &address,
         "POST",
@@ -192,9 +218,36 @@ fn configured_agents_play_over_http() {
             404
         );
     }
+    let (claim, cancel) = thread::scope(|scope| {
+        let claim =
+            scope.spawn(|| request(&address, "POST", &queued_path, Some(&queue_token), None));
+        let cancel =
+            scope.spawn(|| request(&address, "DELETE", &queued_path, Some(&queue_token), None));
+        (claim.join().unwrap(), cancel.join().unwrap())
+    });
+    assert!(matches!(
+        (claim.status, cancel.status),
+        (200, 404) | (404, 204)
+    ));
+    if claim.status == 200 {
+        let retry = request(&address, "POST", &queued_path, Some(&queue_token), None);
+        assert_eq!(retry.body["match"]["id"], claim.body["match"]["id"]);
+        assert_eq!(
+            request(
+                &address,
+                "DELETE",
+                &match_path(&claim.body),
+                Some(&queue_token),
+                None
+            )
+            .status,
+            204
+        );
+    }
     for (opponent, seat) in [("spatial_global", 0), ("custom", 1)] {
-        let game = create(&address, opponent, seat);
+        let mut game = create(&address, opponent, seat);
         assert_eq!(game["match"]["opponent"], opponent);
+        game["match"] = settled(&address, &game);
         assert_eq!(game["match"]["revision"], seat);
         let reply = request(
             &address,
@@ -204,7 +257,8 @@ fn configured_agents_play_over_http() {
             Some(&movement(&game["match"])),
         );
         assert_eq!(reply.status, 200);
-        assert_eq!(reply.body["revision"], seat + 2);
+        assert_eq!(reply.body["revision"], seat + 1);
+        assert_eq!(settled(&address, &game)["revision"], seat + 2);
     }
 }
 
@@ -346,5 +400,25 @@ fn token(game: &Value) -> &str {
 }
 
 fn movement(state: &Value) -> Value {
-    json!({"revision":state["revision"], "action":state["legal_actions"][0]})
+    let actions = state["legal_actions"].as_array().unwrap();
+    let action = actions
+        .iter()
+        .find(|action| action["kind"] != "exchange")
+        .unwrap_or(&actions[0]);
+    json!({"revision":state["revision"], "action":action})
+}
+
+fn settled(address: &str, game: &Value) -> Value {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = request(address, "GET", &match_path(game), Some(token(game)), None);
+        assert_eq!(reply.status, 200);
+        if !reply.body["outcome"].is_null()
+            || reply.body["current_player"] == reply.body["human_seat"]
+        {
+            return reply.body;
+        }
+        assert!(Instant::now() < end, "opponent turn did not finish");
+        thread::sleep(Duration::from_millis(5));
+    }
 }

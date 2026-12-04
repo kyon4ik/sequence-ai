@@ -1,5 +1,6 @@
 {
   "bind": "0.0.0.0:8080",
+  "max_matches": 100,
   "agents": [
     {"id": "heuristic", "name": "Heuristic", "policy": {"kind": "heuristic"}}
   ]

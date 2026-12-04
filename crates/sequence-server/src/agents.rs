@@ -171,6 +171,10 @@ impl<'a> Registry<'a> {
         &self.0
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|agent| agent.id == id)
+    }
+
     pub fn build(&self, id: &str, seed: u64) -> Option<Box<dyn MatchPolicy + 'a>> {
         self.0
             .iter()
