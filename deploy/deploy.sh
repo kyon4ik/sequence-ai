@@ -50,6 +50,36 @@ save_state() {
     state=$(cat -- "$state_file")
 }
 
+prune_images() {
+    local keep images repository tag digest image containers result=0
+    keep=$(jq -er '
+        select(.active != null) | (.active, .previous, .pending) |
+        select(. != null) | (.server, .frontend) |
+        if type == "string" then . else error("Invalid deployment image reference") end
+    ' <<< "$state") || return 1
+
+    images=$(docker image ls --digests --no-trunc \
+        --format '{{.Repository}} {{.Tag}} {{.Digest}}') || return 1
+    while read -r repository tag digest; do
+        case "$repository" in
+            "$IMAGE_REPOSITORY-server"|"$IMAGE_REPOSITORY-frontend") ;;
+            *) continue ;;
+        esac
+        [[ $tag == '<none>' && $digest =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+
+        image="$repository@$digest"
+        if grep -Fxq -- "$image" <<< "$keep"; then
+            continue
+        fi
+
+        containers=$(docker container ls --all --quiet --filter "ancestor=$image") || return 1
+        [[ -z $containers ]] || continue
+
+        docker image rm --no-prune "$image" || result=1
+    done <<< "$images"
+    return "$result"
+}
+
 validate_release() {
     jq -ce --arg repo "$IMAGE_REPOSITORY" '
         def image($prefix):
@@ -110,6 +140,11 @@ restore() {
     fi
 }
 
+if [[ "$#:${1:-}" == 1:prune-images ]]; then
+    prune_images || fail "Could not complete Sequence image cleanup."
+    exit 0
+fi
+
 active=$(jq -c .active <<< "$state")
 pending=$(jq -c .pending <<< "$state")
 if [[ $pending != null ]]; then
@@ -131,7 +166,7 @@ case "$#:${1:-}" in
             fail "There is no previous deployment."
         pull_policy=missing
         ;;
-    *) fail "Usage: deploy.sh < release.json or deploy.sh rollback" ;;
+    *) fail "Usage: deploy.sh < release.json, deploy.sh rollback, or deploy.sh prune-images" ;;
 esac
 
 release=$(validate_release "$release") || fail "Invalid release manifest."
@@ -157,6 +192,7 @@ if compose "$release" up --wait --wait-timeout 90 --pull "$pull_policy" && probe
         .active = .pending | .pending = null
     '
     printf 'Deployment is healthy at %s.\n' "$PUBLIC_ORIGIN"
+    prune_images || printf 'Warning: Could not complete Sequence image cleanup.\n' >&2
     exit 0
 fi
 
